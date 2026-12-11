@@ -134,6 +134,13 @@ describe("getSupportedThinkingLevels", () => {
 		}
 	});
 
+	it("uses a 500K context window for OpenAI Codex GPT-6 Astra", () => {
+		expect(getModel("openai-codex", "gpt-6-astra")).toMatchObject({
+			contextWindow: 500000,
+			maxTokens: 128000,
+		});
+	});
+
 	it.each([
 		["gpt-6-sol", { input: 2, output: 10, cacheRead: 0.2, cacheWrite: 2.5 }, 272000],
 		["gpt-6-luna", { input: 0.1, output: 0.5, cacheRead: 0.01, cacheWrite: 0.125 }, 272000],
