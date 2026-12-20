@@ -52,11 +52,20 @@ jobs:
       - name: Check
         run: npm run check
 
-      # The checkout has no tags; the released changelog sections are compared with the newest release tag.
-      - name: Fetch the newest release tag
+      - name: Fetch the release tag for changelog checks
+        env:
+          IS_FORK: ${{ github.event.repository.fork }}
         run: |
-          tag=$(git ls-remote --tags --sort=-v:refname origin 'v*.*.*' | grep -v '\^{}' | head -1 | sed 's#.*refs/tags/##')
-          git fetch --depth=1 origin "refs/tags/$tag:refs/tags/$tag"
+          if [ "$IS_FORK" = true ]; then
+            # Forks may have no tags or trail upstream by several releases.
+            remote=https://github.com/earendil-works/pi.git
+            tag="v$(node -p 'require("./packages/ai/package.json").version')"
+          else
+            remote=origin
+            tag=$(git ls-remote --tags --refs --sort=-v:refname origin 'v*.*.*' | awk 'NR == 1 {sub("refs/tags/", "", $2); print $2}')
+          fi
+          test -n "$tag" || { echo '::error::No release tag found'; exit 1; }
+          git fetch --depth=1 "$remote" "refs/tags/$tag:refs/tags/$tag"
 
       - name: Check released changelog sections
         run: npm run check:released-changelogs
