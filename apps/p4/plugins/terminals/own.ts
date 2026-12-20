@@ -15,20 +15,27 @@ import {
 	obj,
 	oneOf,
 	opt,
+	ordered,
 	Server,
 	SessionId,
 	type Static,
 	str,
+	TypedPath,
 	union,
 	WorkspaceId,
-	whileFollowed,
 } from "@earendil-works/p4/v1";
-import { MachineId } from "@earendil-works/p4/v1/environments";
-import { ConversationKey, Location } from "@earendil-works/p4/v1/harness";
+import { type MachineAccess, MachineId } from "@earendil-works/p4/v1/environments";
+import { Location, LocationInput } from "@earendil-works/p4/v1/harness";
 import { TerminalId } from "./contract.ts";
 import { terminalsPlugin } from "./plugin.ts";
 
-/** A terminal's size in cells: its fields, which the attach socket's `resize` checks too. */
+/**
+ * What a person may do with a terminal they see: Use, both ways (keys, sizes, colours); Read, watch it. The server's
+ * viewer and the page's view each carry one.
+ */
+export type TerminalAccess = Exclude<MachineAccess, "none">;
+
+/** A terminal's size in cells: its fields, which `Terminals.resize` takes too. */
 export const TERMINAL_SIZE = { cols: int({ min: 1, max: 1000 }), rows: int({ min: 1, max: 1000 }) };
 
 /** A terminal's size in cells. */
@@ -65,28 +72,30 @@ export const TerminalRow = obj({
 export type TerminalRow = Static<typeof TerminalRow>;
 
 /**
- * A running terminal's screen as it changes (never stored): the title its program set (`""`: none), its size, whether
- * the machine can be reached (`reachable: false` while the server reattaches after a restart or a lost connection), and
- * when its program last printed (`outputAt`, at most once a second; `NO_TIME` before any live output: replayed output
- * from before a restart is none), so a page can mark terminals with output the person hasn't seen.
+ * A held terminal's screen as it changes (never stored): the title its program set (`""`: none; an ended one keeps its
+ * last), whether the machine can be reached (`reachable: false` while the server reattaches after a restart or a lost
+ * connection, and once ended), and when its program last printed (`outputAt`, at most once a second; `NO_TIME` before
+ * any live output: replayed output from before a restart is none), so a page can mark terminals with output the person
+ * hasn't seen. Its size is the attach socket's.
  */
 export const TerminalScreen = obj({
 	terminal: TerminalId,
 	title: str(),
-	cols: int({ min: 1 }),
-	rows: int({ min: 1 }),
 	reachable: bool(),
 	outputAt: EpochMs,
 });
 
-/** A running terminal's screen (see `TerminalScreen`). */
+/** A held terminal's screen (see `TerminalScreen`). */
 export type TerminalScreen = Static<typeof TerminalScreen>;
+
+/** The screens' order, as the host keeps them: by terminal id. */
+export const TerminalScreenOrder = ordered(TerminalScreen, { key: ["terminal"] });
 
 /**
  * Where a person opens a terminal elsewhere than a conversation works: a machine, and a folder on it (the machine's
  * home folder when left out).
  */
-export const TerminalPlace = obj({ machine: MachineId, folder: opt(FolderPath) });
+export const TerminalPlace = obj({ machine: MachineId, folder: opt(TypedPath) });
 
 /** Where a person opens a terminal (see `TerminalPlace`). */
 export type TerminalPlace = Static<typeof TerminalPlace>;
@@ -97,38 +106,59 @@ export const ColorScheme = oneOf("light", "dark");
 /** A terminal's name as it is opened with one: short, one line. */
 export const TerminalName = str({ min: 1, max: 60, pattern: "^[^\\n\\r]+$" });
 
-/** What closing a terminal did: closed, or not yet because a job runs in front of its shell (`program`, if known). */
+/**
+ * What closing a terminal did: closed, or not yet because a job runs in front of its shell (`program`), or may (`""`:
+ * the machine can't tell, as on Windows).
+ */
 export const Closed = union([obj({ kind: lit("closed") }), obj({ kind: lit("busy"), program: str() })]);
 
 /** What closing a terminal did (see `Closed`). */
 export type Closed = Static<typeof Closed>;
 
 /**
+ * Who sizes a terminal: the driving page, by its drive's number, or a Fit (a person's, or a page about to send its
+ * person's input; see `Terminals.resize`).
+ */
+export const ResizeBy = union([obj({ kind: lit("drive"), drive: int({ min: 1 }) }), obj({ kind: lit("fit") })]);
+
+/** Who sizes a terminal (see `ResizeBy`). */
+export type ResizeBy = Static<typeof ResizeBy>;
+
+/** A page's colours as the server takes them: its text's and its canvas's, each 0xRRGGBB. */
+const PAGE_COLORS = {
+	foreground: int({ min: 0, max: 0xffffff }),
+	background: int({ min: 0, max: 0xffffff }),
+};
+
+/**
  * A session's terminals for a person or an agent present in the session (the page's pane). `terminals` lists them,
- * oldest first; `screens` the running ones' screens while followed. Opening, attaching, closing and renaming check the
- * machine rule on the terminal's machine in the session for the caller (`checkMachine`): Use for a person.
+ * oldest first; `screens` every held terminal's screen (an ended one's until its row goes), each changed row told on
+ * its own. Opening, closing, renaming, sizing and colouring check the machine rule on the terminal's machine in the
+ * session for the caller (`checkMachine`: Use for a person, Work for the agents); attaching needs only Read
+ * (`machineAccess`), and a person with Read alone watches: their socket carries no keys. `open` takes its place
+ * (`at`), never the server's choice.
  */
 export const Terminals = terminalsPlugin.remote("terminals", {
-	version: 1,
+	// 3: a terminal's location and `open`'s `at` in either system's spelling (`FolderPath` answered, `LocationInput`
+	// asked). 4: `resize` and `theme` methods (they were the attach socket's messages).
+	version: 4,
 	params: { session: SessionId },
 	hostAddress: () => Server(),
 	// A present caller's admission carries no data.
 	admission: obj({}),
 	state: {
 		terminals: listOf(TerminalRow),
-		screens: whileFollowed(arr(TerminalScreen)),
+		screens: listOf(TerminalScreen),
 	},
 	methods: {
 		/**
-		 * A new terminal, a login shell at `at` (a machine and folder the session may use: "New terminal on…", "Start
-		 * again here"), else where `conversation` works (its own location, else the session's; the main conversation
-		 * when left out), at `size` until a viewer resizes it; `scheme` (dark when left out) tells programs
-		 * that read only their environment (`COLORFGBG`) whether the page is light or dark.
+		 * A new terminal, a login shell at `at` (a machine and folder the session may use: where the pane says New opens,
+		 * "New terminal on…", "Start again here"), at `size` until a page resizes it; `scheme` (dark when left out)
+		 * tells programs that read only their environment (`COLORFGBG`) whether the page is light or dark.
 		 */
 		open: method(
 			obj({
-				at: opt(TerminalPlace),
-				conversation: opt(ConversationKey),
+				at: TerminalPlace,
 				name: opt(TerminalName),
 				size: TerminalSize,
 				scheme: opt(ColorScheme),
@@ -144,6 +174,17 @@ export const Terminals = terminalsPlugin.remote("terminals", {
 		close: method(obj({ terminal: TerminalId, force: opt(bool()) }), Closed),
 		/** Renames `terminal` (`""`: no name). */
 		rename: method(obj({ terminal: TerminalId, name: union([TerminalName, lit("")]) })),
+		/**
+		 * Sizes `terminal`'s program's terminal, every attached page hearing the size: for the driving page (`drive`, the
+		 * number its socket was told: nothing once someone else typed since) or a Fit (`fit`, always: a person's, or a page's
+		 * before its person's input).
+		 */
+		resize: method(obj({ terminal: TerminalId, ...TERMINAL_SIZE, by: ResizeBy })),
+		/**
+		 * Gives `terminal` a page's colours: the server makes the terminal's palette from them (`terminalPalette`, as the
+		 * page does), which answers the program's colour queries; its light or dark reaches programs that follow it.
+		 */
+		theme: method(obj({ terminal: TerminalId, ...PAGE_COLORS })),
 	},
 });
 
@@ -170,13 +211,15 @@ export const Waited = oneOf("quiet", "exit", "match", "timeout", "closed");
 
 /**
  * A terminal as the agents' tools answer it: its number, whether its program runs, the job in front of its shell
- * (`foreground`, while one runs), its exit code once ended. Its fields, which the tools' answers share.
+ * (`foreground`, while one runs; `foregroundUnknown` where the machine can't tell), its exit code once ended. Its
+ * fields, which the tools' answers share.
  */
 const WINDOW = {
 	window: int({ min: 1 }),
 	terminal: TerminalId,
 	running: bool(),
 	foreground: opt(str()),
+	foregroundUnknown: opt(lit(true)),
 	exitCode: opt(int()),
 };
 
@@ -229,7 +272,9 @@ export type WindowTarget = Static<typeof WindowTarget>;
  * conversations works. Writes take a `key`: a call with a key the server has seen answers the first call's result.
  */
 export const TerminalTools = terminalsPlugin.remote("terminal-tools", {
-	version: 1,
+	// 2: a folder or path in either system's spelling (`FolderPath`: a Windows one too). 3: `foregroundUnknown`, a
+	// machine that can't tell what is in front of a shell (Windows).
+	version: 3,
 	params: { session: SessionId },
 	hostAddress: () => Server(),
 	admission: obj({}),
@@ -247,7 +292,7 @@ export const TerminalTools = terminalsPlugin.remote("terminal-tools", {
 		open: method(
 			obj({
 				key: CallKey,
-				location: Location,
+				location: LocationInput,
 				name: opt(TerminalName),
 				command: opt(str({ max: 64 * 1024 })),
 				wait: opt(TerminalWait),
@@ -292,12 +337,12 @@ export const TerminalTools = terminalsPlugin.remote("terminal-tools", {
 export const KeptId = str({ min: 1, max: 200 });
 
 /**
- * Whose a kept terminal is: a session's, while a row of this Pi holds it (`live`: the session is a workspace now;
- * `name`: the session's name as the caller may see it, `""` when not), or nobody's (`lost`: no row holds it: its
+ * Whose a kept terminal is: a session's, while a row of this Pi holds it (`live`: the session is a workspace now; its
+ * name is the reader's to look up, `useTargetNames`, as they may see it), or nobody's (`lost`: no row holds it: its
  * session was archived or removed while the machine was away, or its row was lost).
  */
 export const KeptOwnerRow = union([
-	obj({ kind: lit("session"), session: SessionId, name: str(), live: bool() }),
+	obj({ kind: lit("session"), session: SessionId, live: bool() }),
 	obj({ kind: lit("lost") }),
 ]);
 
@@ -322,19 +367,24 @@ export const MachineTerminalRow = obj({
 /** A kept terminal as a machine's Settings lists it (see `MachineTerminalRow`). */
 export type MachineTerminalRow = Static<typeof MachineTerminalRow>;
 
+/** The kept terminals' order: oldest first, by id on a tie. */
+export const MachineTerminalOrder = ordered(MachineTerminalRow, { key: ["kept"], order: ["startedAt", "kept"] });
+
 /**
  * This Pi's kept terminals on one machine, as a person reaches it from `workspace` (its Settings): for a person with
  * Use on the machine there (the machine rule, live), so terminals that outlived their session (`lost`) can be found and
- * ended. `terminals` is the machine's own list, read anew while followed, oldest first; `kill` ends one (a session's
- * terminal as its close does: its row removed too).
+ * ended. `terminals` is the machine's own list, whole, oldest first, read anew while it is followed (a failed read
+ * fails it with the machine's words, never shows an empty list); `kill` ends one (a session's terminal as its close
+ * does: its row removed too), refused while the program may still run.
  */
 export const MachineTerminals = terminalsPlugin.remote("machine-terminals", {
-	version: 1,
+	// 3: a folder or path in either system's spelling (`FolderPath`: a Windows one too).
+	version: 3,
 	params: { workspace: WorkspaceId, machine: MachineId },
 	hostAddress: () => Server(),
 	// An admitted person's admission carries no data.
 	admission: obj({}),
-	state: { terminals: whileFollowed(arr(MachineTerminalRow)) },
+	state: { terminals: listOf(MachineTerminalRow) },
 	methods: {
 		/**
 		 * Kills kept terminal `kept` at once, also while a job runs in it (the page asks first; one already gone is no
@@ -352,7 +402,6 @@ export const ATTACH_PATH = terminalsPlugin.route("attach");
 
 /**
  * The attach socket's address of `terminal` in `session`: both in the path, so a single-use sign-in is for it alone.
- *
  */
 export function attachPath(session: SessionId, terminal: TerminalId): string {
 	return `${ATTACH_PATH}/${encodeURIComponent(session)}/${encodeURIComponent(terminal)}`;

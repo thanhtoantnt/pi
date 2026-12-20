@@ -1,6 +1,4 @@
-// Share's writes and words shared by its rows (`share-rows.tsx`, the one Share) and its party sheets: a role choice
-// written (`write`), a row's role in words (`roleText`), every plugin role's label (`labelsOf`), and what a party's
-// name opens (`targetOf`).
+// Share's writes and words, shared by its rows (`share-rows.tsx`) and its party sheets.
 
 import type { Context, Party, RoleValue, Rung, ShareRow, ThingId, WorkspaceId } from "@earendil-works/p4/v1";
 import type { useMessageText } from "@earendil-works/p4/v1/web";
@@ -27,9 +25,14 @@ export function roleText(
 	return [rung, ...extras].join(", ");
 }
 
-/** Writes a role choice for `row` (on `thing` when given): a rung or a plugin role set here, the row unset, or None. */
+/**
+ * Writes a role choice for `row` (on `thing` when given): a rung or a plugin role set here, the row unset, or None. Each
+ * changes only what it names, applied on the row as stored (a rung keeps the plugin roles, a plugin role the rung and
+ * the others): two choices sent at once, here or elsewhere, both hold. A plugin role is turned on or off as the sheet
+ * shows it (`row.extras`).
+ */
 export function write(
-	share: ShareTicks,
+	share: Pick<ShareTicks, "setRole" | "setRoleExtra" | "unsetRole">,
 	row: ShareRow,
 	choice: RoleChoice,
 	thing: ThingId | undefined,
@@ -38,13 +41,12 @@ export function write(
 	const on = thing === undefined ? {} : { thing };
 	switch (choice.kind) {
 		case "rung":
-			return share.setRole({ party: row.party, role: choice.role, extras: [...row.extras], ...on }, ctx);
-		case "extra": {
-			const extras = row.extras.includes(choice.role)
-				? row.extras.filter((each) => each !== choice.role)
-				: [...row.extras, choice.role];
-			return share.setRole({ party: row.party, role: row.role, extras, ...on }, ctx);
-		}
+			return share.setRole({ party: row.party, role: choice.role, ...on }, ctx);
+		case "extra":
+			return share.setRoleExtra(
+				{ party: row.party, extra: choice.role, on: !row.extras.includes(choice.role), ...on },
+				ctx,
+			);
 		case "inherit":
 			return share.unsetRole({ party: row.party, ...on }, ctx);
 		case "remove":

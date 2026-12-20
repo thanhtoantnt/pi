@@ -38,14 +38,20 @@ it("uses API-equivalent reference costs for Coding Plan models", () => {
 	}
 });
 
-// The live Coding Plan no longer lists GLM-5.2. Exercise its special off mapping and price fallback offline.
-it.each(["glm-5.2", "glm-5.2-highspeed"])("keeps %s effort levels and zero cost without an API price", (id) => {
+// Even for retired models, only the catalog's advertised effort levels determine whether off is available.
+it.each([
+	{ id: "glm-5.2", off: null },
+	{ id: "glm-5.2-highspeed", off: "none" },
+] as const)("keeps $id effort levels and zero cost without an API price", ({ id, off }) => {
 	const entry: ModelsDevV2Model = {
 		id,
 		name: id,
 		type: "chat",
 		modalities: { input: ["text"], output: ["text"] },
-		capabilities: { tools: { supported: true }, reasoning: { supported: true, effort: ["high", "max"] } },
+		capabilities: {
+			tools: { supported: true },
+			reasoning: { supported: true, effort: off ? [off, "high", "max"] : ["high", "max"] },
+		},
 		api: {},
 	};
 	const catalog = buildCatalog(
@@ -64,6 +70,6 @@ it.each(["glm-5.2", "glm-5.2-highspeed"])("keeps %s effort levels and zero cost 
 		id,
 		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 		compat: { supportsReasoningEffort: true },
-		thinkingLevelMap: { off: "none", minimal: null, low: null, medium: null, high: "high", xhigh: null, max: "max" },
+		thinkingLevelMap: { off, minimal: null, low: null, medium: null, high: "high", xhigh: null, max: "max" },
 	});
 });

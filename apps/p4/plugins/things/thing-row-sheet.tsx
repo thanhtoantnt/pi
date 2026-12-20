@@ -1,225 +1,399 @@
-// A thing row's sheet on a place's Settings face (target §20; the one rule for every row, groups mock 10, 11, 15): Open
-// first, then what the reader may do with it here, its removal last in the danger colour with a line saying what it
-// does.
-// - A thing living here: Open, Rename (its name in place, Rename's tick), Move… and Delete (Move's tick, behind a
-//   question); a fixed thing (This device, the vault) no Move or Delete, its line saying why.
-// - A thing from above: Open, Override here (an override kind: the add sheet on its form, starting from this one),
-//   Hide here (Hide's tick: hidden here and below; it stays where it lives; for an override kind none of the kind
-//   from above applies here and below, its note in the kind's words: `thingPage`'s `hiddenLine`).
+// Actions for a thing row in Settings: an anchored menu on desktop or a row sheet on phones.
 
-import { type KindName, type ManagedRow, ThingKindsView, type WorkspaceId, withTicks } from "@earendil-works/p4/v1";
+import type {
+	ConfigLayer,
+	Context,
+	KeptFrom,
+	KindName,
+	ManagedRow,
+	MessageData,
+	WorkspaceId,
+} from "@earendil-works/p4/v1";
 import {
 	ActionRow,
 	AddThing,
 	ChevronRightIcon,
 	DeleteIcon,
 	EditIcon,
+	Menu,
 	MoveDialog,
 	MoveUpIcon,
 	RowList,
 	RowSheet,
-	ThingPages,
 	useAction,
-	useHeld,
 	useKindIcon,
 	useMessages,
 	useMessageText,
 	useNames,
-	useOpenThing,
+	usePopup,
 	useRegistry,
-	useWatch,
 	useWorkspace,
 	VisibilityOffIcon,
-	WorkspacePages,
 } from "@earendil-works/p4/v1/web";
-import { useState } from "react";
+import { ThingPages, useOpenThing, WorkspacePages } from "@earendil-works/p4/v1/web/kit";
+import { type ComponentType, Fragment, type ReactElement, useMemo, useState } from "react";
 import { ErrorLine } from "./error-line.tsx";
+import type { LockedSeeds } from "./file-policy-lines.tsx";
+import { useKindsData } from "./kinds-data.ts";
 import { page } from "./page-messages.ts";
+import { type SheetActions, useSheetActions } from "./row-actions.ts";
 import { ConfirmSheet } from "./row-sheet.tsx";
+import styles from "./rows.module.css";
+import { INFO } from "./workspace-info.ts";
 
-/** `row`'s sheet at `workspace`, `from` the name of the place it comes from (or lives in). */
-export function ThingRowSheet({
-	workspace,
-	row,
-	from,
-	onClose,
-}: {
+type RowScope = {
 	readonly workspace: WorkspaceId;
 	readonly row: ManagedRow;
+	readonly locked: LockedSeeds;
+	readonly destination: "settings" | "view";
 	readonly from: string;
-	readonly onClose: () => void;
-}) {
+};
+
+type RowDialog = "rename" | "move" | "delete" | "override";
+type RowAction = RowDialog | "hide" | "view";
+type RowItem = {
+	readonly id: RowAction;
+	readonly Icon: ComponentType;
+	readonly label: string;
+	readonly shown: boolean;
+	readonly danger?: boolean;
+	readonly disabled?: boolean;
+};
+
+type RowNote =
+	| { readonly kind: "blocked"; readonly reason: RowBlock["reason"]; readonly text: string }
+	| { readonly kind: "fixed"; readonly workspaceKind: KindName; readonly text: string }
+	| { readonly kind: "kept"; readonly layer: ConfigLayer; readonly text: string }
+	| { readonly kind: "delete" | "hide"; readonly text: string };
+
+/** The phone row sheet and the thing's Manage section use the same explanatory copy. */
+export function useThingRowNote(
+	{ workspace, row, from }: Pick<RowScope, "workspace" | "row" | "from">,
+	shows: SheetActions,
+): RowNote | undefined {
+	const { t } = useMessages(page);
+	const text = useMessageText();
+	const fixed = useFixedLine(workspace);
+	const pageOfKind = useRegistry(ThingPages)?.get(row.kind)?.value;
+	const overrides = useKindsData(KINDS)?.kinds[row.kind]?.override === true;
+	if (row.blocked !== null)
+		return { kind: "blocked", reason: row.blocked.reason, text: text(blockedLine(row.blocked)) };
+	if (row.from === null) {
+		if (row.fixed)
+			return fixed === undefined ? undefined : { kind: "fixed", workspaceKind: fixed.kind, text: fixed.line };
+		if (row.kept !== null) return { kind: "kept", layer: row.kept.layer, text: text(keptLine(row.kept)) };
+		return shows.remove ? { kind: "delete", text: t("deleteNote") } : undefined;
+	}
+	if (!shows.hide) return undefined;
+	const hiddenLine = pageOfKind?.hiddenLine === undefined ? t("hiddenOverride") : text(pageOfKind.hiddenLine);
+	return { kind: "hide", text: overrides ? hiddenLine : t("hideNote", from) };
+}
+
+/** The same actions and permission checks serve the desktop menu and the phone drawer. */
+function useThingRowActions({ workspace, row, locked, destination, from }: RowScope) {
 	const { t } = useMessages(page);
 	const names = useNames();
 	const icon = useKindIcon();
 	const openThing = useOpenThing();
-	const held = useWorkspace(workspace);
-	const ref = held.kind === "ready" ? held.ref : undefined;
-	const kinds = useWatch(useHeld(ThingKindsView, {})?.kinds);
-	const rename = withTicks(ref, "rename");
-	const move = withTicks(ref, "move");
-	const hide = withTicks(ref, "hide");
-	const action = useAction();
-	const [open, setOpen] = useState<"move" | "delete" | "override" | undefined>(undefined);
+	const held = useWorkspace(workspace, NO_READ);
+	const ready = held.kind === "ready" ? held.held : undefined;
+	const rename = ready?.can.rename;
+	const move = ready?.can.move;
+	const hide = ready?.can.hide;
+	const asked = useMemo(() => [row], [row]);
+	const shows = useSheetActions(workspace, asked, destination, locked)(row);
+	const action = useAction(ready);
 	const name = names.thing(row.kind, row.name);
 	const kind = names.kind(row.kind);
 	const here = row.from === null;
-	const override = !here && kinds?.[row.kind]?.override === true;
-	const fixedLine = useFixedLine(workspace);
-	const hiddenLine = useHiddenLine(row.kind);
-	const note = here
-		? row.fixed
-			? fixedLine
-			: move === undefined
-				? undefined
-				: t("deleteNote")
-		: hide === undefined
-			? undefined
-			: override
-				? hiddenLine
-				: t("hideNote", from);
+	const line = here
+		? name === kind
+			? t("livesIn", from)
+			: t("kindLivesIn", kind, from)
+		: name === kind
+			? t("fromPlace", from)
+			: t("kindFrom", kind, from);
+	const items: readonly RowItem[] = [
+		{ id: "view", Icon: ChevronRightIcon, label: t("open"), shown: shows.open },
+		{ id: "rename", Icon: EditIcon, label: t("rename"), shown: shows.rename },
+		{ id: "move", Icon: MoveUpIcon, label: t("moveOpen"), shown: shows.move },
+		{ id: "override", Icon: EditIcon, label: t("overrideHere"), shown: shows.override },
+		{ id: "delete", Icon: DeleteIcon, label: t("delete"), shown: shows.remove, danger: true },
+		{
+			id: "hide",
+			Icon: VisibilityOffIcon,
+			label: t("hideHere"),
+			shown: shows.hide && hide !== undefined,
+			danger: true,
+			disabled: action.pending,
+		},
+	];
+	const choose = (id: RowAction, close: () => void, showDialog: (dialog: RowDialog) => void) => {
+		switch (id) {
+			case "view":
+				openThing(workspace, row.thing, row);
+				break;
+			case "hide":
+				if (hide !== undefined)
+					void action.run(async (ctx) => {
+						await hide.hideThing({ thing: row.thing, shown: false }, ctx);
+						close();
+					});
+				break;
+			default:
+				showDialog(id);
+		}
+	};
+	return {
+		choose,
+		error: action.error,
+		Icon: icon(row.kind),
+		items: items.filter((item) => item.shown),
+		line,
+		name,
+		shows,
+		onRename:
+			shows.rename && rename !== undefined
+				? (next: string, ctx: Context) => rename.renameThing({ thing: row.thing, name: next }, ctx)
+				: undefined,
+		remove:
+			shows.remove && move !== undefined ? (ctx: Context) => move.removeThing({ thing: row.thing }, ctx) : undefined,
+	};
+}
+
+/** The desktop row's ⋯ opens a menu anchored like the sidebar's. */
+export function ThingRowMenu({ trigger, ...scope }: RowScope & { readonly trigger: ReactElement }) {
+	const popup = usePopup();
+	const [dialog, setDialog] = useState<RowDialog>();
+	return (
+		<>
+			<Menu.Root popup={popup}>
+				<Menu.Trigger render={trigger} />
+				<Menu.Portal>
+					<Menu.Positioner align="end" sideOffset={4}>
+						<Menu.Popup
+							data-things-row-menu={scope.row.thing}
+							finalFocus={dialog === undefined ? undefined : false}
+						>
+							<ThingRowMenuItems close={() => popup.onOpenChange(false)} onDialog={setDialog} scope={scope} />
+						</Menu.Popup>
+					</Menu.Positioner>
+				</Menu.Portal>
+			</Menu.Root>
+			{dialog === undefined ? null : <ThingRowSheet {...scope} only={dialog} onClose={() => setDialog(undefined)} />}
+		</>
+	);
+}
+
+/** The portal mounts these actions only while its menu is shown. */
+function ThingRowMenuItems({
+	close,
+	onDialog,
+	scope,
+}: {
+	readonly close: () => void;
+	readonly onDialog: (dialog: RowDialog) => void;
+	readonly scope: RowScope;
+}) {
+	const { choose, error, items } = useThingRowActions(scope);
+	const firstDanger = items.find((item) => item.danger);
+	return (
+		<Menu.Group>
+			{items.map(({ id, Icon, label, disabled, danger }) => (
+				<Fragment key={id}>
+					{id === firstDanger?.id && id !== items[0]?.id ? <Menu.Separator /> : null}
+					<Menu.Item
+						className={danger ? styles.dangerMenuItem : undefined}
+						closeOnClick={id !== "hide"}
+						disabled={disabled}
+						icon={<Icon />}
+						onClick={() => choose(id, close, onDialog)}
+						{...{ [`data-things-row-${id}`]: scope.row.thing }}
+					>
+						{label}
+					</Menu.Item>
+				</Fragment>
+			))}
+			<ErrorLine text={error} />
+		</Menu.Group>
+	);
+}
+
+/** A phone drawer for the row, or the focused action picked from the desktop menu. */
+export function ThingRowSheet({
+	onClose,
+	only,
+	...scope
+}: RowScope & { readonly onClose: () => void; readonly only?: RowDialog }) {
+	const { choose, error, Icon, items, line, name, shows, onRename, remove } = useThingRowActions(scope);
+	const note = useThingRowNote(scope, shows);
+	const [open, setOpen] = useState<Exclude<RowDialog, "rename">>();
+	if (only !== undefined && only !== "rename") {
+		return (
+			<ThingRowDialog dialog={only} name={name} onClose={onClose} onDone={onClose} remove={remove} scope={scope} />
+		);
+	}
 	return (
 		<RowSheet
-			data={{ "data-things-thing-sheet": row.thing }}
-			Icon={icon(row.kind)}
-			// A name that is its kind's title says the kind already: the line says only where.
-			line={
-				here
-					? name === kind
-						? t("livesIn", from)
-						: t("kindLivesIn", kind, from)
-					: name === kind
-						? t("fromPlace", from)
-						: t("kindFrom", kind, from)
-			}
-			note={note}
+			data={{ "data-things-thing-sheet": scope.row.thing }}
+			Icon={Icon}
+			line={line}
+			note={only === undefined ? note?.text : undefined}
 			onClose={onClose}
-			onRename={
-				here && row.letIn && rename !== undefined
-					? (next, ctx) => rename.renameThing({ thing: row.thing, name: next }, ctx)
-					: undefined
-			}
+			onRename={onRename}
+			rename={only === "rename" ? "only" : undefined}
 			title={name}
 		>
-			{({ close, rename: startRename }) => (
-				<>
-					<RowList>
-						{row.letIn ? (
-							<ActionRow
-								data={{ "data-things-row-open": row.thing }}
-								Icon={ChevronRightIcon}
-								label={t("open")}
-								// In the view its row's facts pick, named by the address: one wave, no `Locate` first.
-								onChoose={() => openThing(workspace, row.thing, row)}
-								plain
+			{({ close, rename }) =>
+				only === "rename" ? null : (
+					<>
+						<RowList>
+							{items.map(({ id, Icon, label, danger, disabled }) => (
+								<ActionRow
+									danger={danger}
+									data={{ [`data-things-row-${id}`]: scope.row.thing }}
+									disabled={disabled}
+									Icon={Icon}
+									key={id}
+									label={label}
+									onChoose={() =>
+										choose(id, close, (dialog) => (dialog === "rename" ? rename() : setOpen(dialog)))
+									}
+									plain={!danger}
+								/>
+							))}
+						</RowList>
+						<ErrorLine text={error} />
+						{open === undefined ? null : (
+							<ThingRowDialog
+								dialog={open}
+								name={name}
+								onClose={() => setOpen(undefined)}
+								onDone={() => {
+									setOpen(undefined);
+									close();
+								}}
+								remove={remove}
+								scope={scope}
 							/>
-						) : null}
-						{here && row.letIn && rename !== undefined ? (
-							<ActionRow
-								data={{ "data-things-row-rename": row.thing }}
-								Icon={EditIcon}
-								label={t("rename")}
-								onChoose={startRename}
-								plain
-							/>
-						) : null}
-						{here && !row.fixed && row.letIn && move !== undefined ? (
-							<ActionRow
-								data={{ "data-things-row-move": row.thing }}
-								Icon={MoveUpIcon}
-								label={t("moveOpen")}
-								onChoose={() => setOpen("move")}
-								plain
-							/>
-						) : null}
-						{override && !row.hidden ? (
-							<ActionRow
-								data={{ "data-things-row-override": row.thing }}
-								Icon={EditIcon}
-								label={t("overrideHere")}
-								onChoose={() => setOpen("override")}
-								plain
-							/>
-						) : null}
-						{here && !row.fixed && move !== undefined ? (
-							<ActionRow
-								danger
-								data={{ "data-things-row-delete": row.thing }}
-								Icon={DeleteIcon}
-								label={t("delete")}
-								onChoose={() => setOpen("delete")}
-							/>
-						) : null}
-						{!here && hide !== undefined ? (
-							<ActionRow
-								danger
-								data={{ "data-things-row-hide": row.thing }}
-								Icon={VisibilityOffIcon}
-								label={t("hideHere")}
-								onChoose={() =>
-									action.run(async (ctx) => {
-										await hide.hideThing({ thing: row.thing, shown: false }, ctx);
-										close();
-									})
-								}
-							/>
-						) : null}
-					</RowList>
-					<ErrorLine text={action.error} />
-					{open === "move" ? (
-						<MoveDialog
-							from={workspace}
-							moving="thing"
-							name={name}
-							onClose={() => setOpen(undefined)}
-							thing={row.thing}
-						/>
-					) : null}
-					{open === "delete" && move !== undefined ? (
-						<ConfirmSheet
-							act={t("delete")}
-							data={{ "data-things-confirm-delete": row.thing }}
-							onClose={() => setOpen(undefined)}
-							onConfirm={async (ctx) => {
-								await move.removeThing({ thing: row.thing }, ctx);
-								close();
-							}}
-							text={t("deleteNote")}
-							title={t("deleteTitle", name)}
-						/>
-					) : null}
-					{open === "override" ? (
-						<AddThing
-							onAdded={() => {
-								setOpen(undefined);
-								close();
-							}}
-							onClose={() => setOpen(undefined)}
-							start={{ kind: row.kind, overrides: row.thing }}
-							workspace={workspace}
-						/>
-					) : null}
-				</>
-			)}
+						)}
+					</>
+				)
+			}
 		</RowSheet>
 	);
 }
 
-/** What hiding one of override kind `kind` from above means here: its kind's words (`hiddenLine`), else the generic. */
-function useHiddenLine(kind: KindName): string {
+/** Longer actions use their existing focused dialogs from either surface. */
+function ThingRowDialog({
+	dialog,
+	name,
+	onClose,
+	onDone,
+	remove,
+	scope: { row, workspace },
+}: {
+	readonly dialog: Exclude<RowDialog, "rename">;
+	readonly name: string;
+	readonly onClose: () => void;
+	readonly onDone: () => void;
+	readonly remove: ((ctx: Context) => Promise<unknown>) | undefined;
+	readonly scope: RowScope;
+}) {
 	const { t } = useMessages(page);
-	const text = useMessageText();
-	const line = useRegistry(ThingPages)?.get(kind)?.value.hiddenLine;
-	return line === undefined ? t("hiddenOverride") : text(line);
+	switch (dialog) {
+		case "move":
+			return <MoveDialog from={workspace} moving="thing" name={name} onClose={onClose} thing={row.thing} />;
+		case "delete":
+			return remove === undefined ? null : (
+				<ConfirmSheet
+					act={t("delete")}
+					data={{ "data-things-confirm-delete": row.thing }}
+					onClose={onClose}
+					onConfirm={async (ctx) => {
+						await remove(ctx);
+						onDone();
+					}}
+					text={t("deleteNote")}
+					title={t("deleteTitle", name)}
+				/>
+			);
+		case "override":
+			return (
+				<AddThing
+					onAdded={onDone}
+					onClose={onClose}
+					start={{ kind: row.kind, overrides: row.thing }}
+					workspace={workspace}
+				/>
+			);
+	}
 }
 
-/** Why a fixed thing has no Move or Delete: its workspace kind's words (`fixedLine`), else the things layer's. */
-function useFixedLine(workspace: WorkspaceId): string {
+/**
+ * Why a fixed thing of `workspace` has no Move or Delete (target §8, "Things a workspace is made with"): worded by the
+ * kind of `workspace`, the workspace it belongs to (`workspacePage`'s `fixedLine`), else the things layer's generic
+ * one, with that kind; `undefined` until the kind is known, so the line never changes its words. The row sheet's note
+ * and the thing's Settings face both say it so.
+ */
+export function useFixedLine(workspace: WorkspaceId): { readonly kind: KindName; readonly line: string } | undefined {
 	const { t } = useMessages(page);
 	const text = useMessageText();
 	const pages = useRegistry(WorkspacePages);
-	const held = useWorkspace(workspace);
-	const info = useWatch(held.kind === "ready" ? held.ref.info : undefined);
-	const line = info === undefined ? undefined : pages?.get(info.kind)?.value.fixedLine;
-	return line === undefined ? t("fixedLine") : text(line);
+	const held = useWorkspace(workspace, INFO);
+	const info = held.kind === "ready" ? held.held.data.info : undefined;
+	if (info === undefined || pages === undefined) return undefined;
+	const line = pages.get(info.kind)?.value.fixedLine;
+	return { kind: info.kind, line: line === undefined ? t("fixedLine") : text(line) };
 }
+
+/**
+ * Why a kept thing has no Move or Delete (target §8, "Kept things"): where it is set, by the layer of its file's entry,
+ * and to edit the file. The row sheet's note and the thing's Settings face both say it so.
+ */
+export function keptLine(kept: KeptFrom): MessageData {
+	return page.message(KEPT_LINE[kept.layer], kept.file);
+}
+
+/** Why device policy holds a row's thing back (a list row's `blocked`). */
+export type RowBlock = NonNullable<ManagedRow["blocked"]>;
+
+/**
+ * Why device policy holds a thing back (target §4, "Device policy"), as a manager's row and its Settings face say it:
+ * not allowed by a layer, being checked or applied, a lock that can't be applied or that keeps another thing, or its
+ * plugin missing.
+ */
+export function blockedLine(block: RowBlock): MessageData {
+	const by = block.by ?? "";
+	switch (block.reason) {
+		case "noMake":
+		case "notListed":
+		case "notAllowed":
+		case "invalid":
+			return page.message("blockedByPolicy", by);
+		case "checking":
+			return page.message("blockedChecking");
+		case "applying":
+			return page.message("blockedApplying");
+		case "unapplied":
+			return page.message("blockedUnapplied", by);
+		case "locked":
+			return page.message("blockedNotAppliedHere", by);
+		case "unregistered":
+		case "gone":
+			return page.message("notAvailable");
+	}
+}
+
+/** A kept thing's line, by its layer. */
+const KEPT_LINE = {
+	admin: "keptAdmin",
+	organization: "keptOrganization",
+	pi: "keptPi",
+} as const satisfies Readonly<Record<ConfigLayer, string>>;
+
+/** A hold reading no member. */
+const NO_READ = [] as const;
+
+/** What the sheet reads of the kinds' data: whether a row's kind overrides. */
+const KINDS = ["kinds"] as const;

@@ -1,8 +1,9 @@
 // `TemplatesList` (`templates-object.ts`) on a real server, This device the location's machine, a project's folder in
 // the case's own folder the working folder, This device's home the server's. Pins: the templates found there, each with
 // its source, argument hint and file's full path, both of one name; a template created, changed or removed
-// changes the list without anyone asking again; the machine's home when no folder is given; a person the machine isn't
-// given to is denied; a session's agents with Work on the machine are let in.
+// changes the list without anyone asking again; the machine's home when no folder is given; a person let in on nothing
+// of the machine is denied; a person with Read alone sees nothing where the place has no folders; a session's agents
+// with Work on the machine are let in.
 
 import assert from "node:assert/strict";
 import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
@@ -12,6 +13,7 @@ import { afterEach, beforeEach, describe, it } from "node:test";
 import {
 	BACKGROUND_CONTEXT as context,
 	type FolderPath,
+	followMembers,
 	type Host,
 	type P4Principal,
 	type Reference,
@@ -26,6 +28,7 @@ import { makeWorkspace, OneThing, Things } from "@earendil-works/p4/v1/server";
 import { SessionWorkspace } from "@earendil-works/p4/v1/sessions";
 import { ids, owner, person, type TestServer, testServer, within } from "@earendil-works/p4/v1/testing";
 import { BY } from "../../../test/things/kind-server.ts";
+import { eventually } from "../../../test/until.ts";
 import { HOME_FOLDER } from "../listed-location.ts";
 import { type FoundTemplates, TemplatesList } from "../templates-list.ts";
 
@@ -66,7 +69,12 @@ beforeEach(async () => {
 			await makeWorkspace(
 				things,
 				SessionWorkspace,
-				{ workspace: project, name: "Fix", input: { location: { machine, folder: ids.folder(work) } }, by: BY },
+				{
+					workspace: project,
+					name: "Fix",
+					input: { location: { kind: "folder", location: { machine, folder: ids.folder(work) } } },
+					by: BY,
+				},
 				ctx,
 			)
 		).workspace;
@@ -104,11 +112,16 @@ function held(
 /** Waits until the list is found and `done` takes it; what it found. */
 async function listed(ref: Reference<typeof TemplatesList>, done: (found: FoundTemplates) => boolean, what: string) {
 	await until(ref.state, (state) => state.kind === "live", within("the list live", context));
-	return (await until(
-		ref.templates,
-		(value) => value.kind === "found" && done(value),
-		within(what, context),
-	)) as FoundTemplates;
+	followMembers(ref, ["templates"]);
+	const found = (): FoundTemplates | undefined =>
+		ref.status.value !== "found"
+			? undefined
+			: { kind: "found", templates: ref.templates.value.rows.map(({ position: _, ...template }) => template) };
+	return eventually(() => {
+		const value = found();
+		if (value === undefined || !done(value)) throw new Error(`not yet: ${what}`);
+		return value;
+	});
 }
 
 /** The names of what `found` lists. */
@@ -121,7 +134,7 @@ describe("the prompt templates a location gives", () => {
 			"review",
 			'---\ndescription: Reviews.\nargument-hint: "[focus]"\n---\nGo.\n',
 		);
-		const user = await putTemplate(w!.t.home, "commit", "Writes commits.\n", ".pi/p4/prompts");
+		const user = await putTemplate(w!.t.home, "commit", "Writes commits.\n", ".config/pi/prompts");
 		const found = await listed(held(), (value) => value.templates.length === 2, "both templates");
 		assert.deepEqual(found.templates, [
 			{ name: "review", description: "Reviews.", argumentHint: "[focus]", path: project, source: "project" },
@@ -132,7 +145,7 @@ describe("the prompt templates a location gives", () => {
 
 	it("lists a project and a user template of one name both, for the holder to choose by its switches", async () => {
 		const project = await putTemplate(w!.work, "commit");
-		const user = await putTemplate(w!.t.home, "commit", undefined, ".pi/p4/prompts");
+		const user = await putTemplate(w!.t.home, "commit", undefined, ".config/pi/prompts");
 		const found = await listed(held(), (value) => value.templates.length === 2, "both files");
 		assert.deepEqual(
 			found.templates.map(({ path, source }) => [path, source]),
@@ -171,19 +184,34 @@ describe("the prompt templates a location gives", () => {
 
 	it("looks from the machine's home when no folder is given", async () => {
 		await putTemplate(w!.work, "review");
-		await putTemplate(w!.t.home, "commit", undefined, ".pi/p4/prompts");
+		await putTemplate(w!.t.home, "commit", undefined, ".config/pi/prompts");
 		const found = await listed(held(HOME_FOLDER), (value) => value.templates.length > 0, "the first look");
 		assert.deepEqual(names(found), ["commit"], "the home's templates, not the working folder's");
 	});
 });
 
+/** Waits until `ref` is live, its look failed and its rows none: what a person with Read alone sees outside. */
+async function nothingFor(ref: Reference<typeof TemplatesList>, what: string): Promise<void> {
+	await until(ref.state, (state) => state.kind === "live", within(`${what} live`, context));
+	followMembers(ref, ["templates"]);
+	await eventually(
+		() => (ref.status.value === "failed" ? ref.templates.value.rows.length : undefined),
+		(rows) => rows === 0,
+	);
+}
+
 describe("who may see the prompt templates a location gives", () => {
-	it("denies a person the machine isn't given to", async () => {
-		// A Viewer of the project: This device's Use is a Participant's.
-		const leo = await person(w!.t, { name: "Leo", in: [w!.project], role: viewer }, context);
-		const ref = held(undefined, await w!.t.client(leo, context));
-		const state = await until(ref.state, (value) => value.kind === "failed", within("Leo denied", context));
+	it("denies a person let in on nothing of the machine", async () => {
+		const mia = await person(w!.t, { name: "Mia" }, context);
+		const ref = held(undefined, await w!.t.client(mia, context));
+		const state = await until(ref.state, (value) => value.kind === "failed", within("Mia denied", context));
 		assert.ok(state.kind === "failed" && state.cause.kind === "denied", "denied");
+	});
+
+	it("shows a person with Read alone nothing where the place has no folders", async () => {
+		// A Viewer of the project: Read alone on This device, and a project has no folders of its own.
+		const leo = await person(w!.t, { name: "Leo", in: [w!.project], role: viewer }, context);
+		await nothingFor(held(undefined, await w!.t.client(leo, context)), "Leo's list");
 	});
 
 	it("lets in a session's agents with Work on the machine", async () => {
@@ -196,15 +224,15 @@ describe("who may see the prompt templates a location gives", () => {
 					machine: w!.machine,
 					folder: w!.work as FolderPath,
 				});
-				return until(
-					ref.templates,
-					(value) => value.kind === "found" && value.templates.length > 0,
-					within("found", ctx),
-				);
+				followMembers(ref, ["templates"]);
+				return until(ref.templates, (value) => value.rows.length > 0, within("found", ctx));
 			},
 			context,
 			{ principal: agents },
 		);
-		assert.deepEqual(found.kind === "found" ? names(found) : [], ["review"]);
+		assert.deepEqual(
+			found.rows.map(({ name }) => name),
+			["review"],
+		);
 	});
 });

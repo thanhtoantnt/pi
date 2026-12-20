@@ -10,6 +10,20 @@
 	overflow-y: auto;
 }
 
+/* The part and its configuration's group (config-sheets.tsx): their lists and Sign in again as wide as the part, one
+ * under the other with no gap between them. */
+.settings,
+.config {
+	display: flex;
+	flex-direction: column;
+	align-self: stretch;
+}
+
+/* Sign in again's list right under the models' list: that list's last line is the one between them, never a second. */
+.again > * > ul:first-child {
+	border-block-start: 0;
+}
+
 .error {
 	color: var(--semantic-color-text-negative);
 }
@@ -26,4 +40,13 @@
 
 .dot[data-ok] {
 	background: var(--semantic-color-icon-positive);
+}
+
+/* The JSON editor: its field as wide as its sheet, its text in the code font. */
+.json {
+	inline-size: 100%;
+}
+
+.json textarea {
+	font: var(--semantic-typography-code-secondary);
 }

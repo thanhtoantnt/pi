@@ -4,6 +4,8 @@
 // (`private`).
 
 import assert from "node:assert/strict";
+import { mkdir } from "node:fs/promises";
+import { join } from "node:path";
 import { after, before, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import { BACKGROUND_CONTEXT as context, sessionOf, type WorkspaceId } from "@earendil-works/p4/v1";
@@ -74,11 +76,13 @@ describe("the project make", () => {
 		const [mine, none] = [await place("Mine"), await place("None")];
 		const agents = { kind: "agent", session: sessionOf(h.workspace) } as const;
 		await store.setRole({ workspace: mine, party: agents, role: "editor", source: by, by }, context);
+		const folder = join(t.home, "webshop");
+		await mkdir(folder);
 		const made = (await script(
 			`return await tools.pi__coding__project__make({
 				workspace: "${mine}",
 				name: "webshop",
-				folder: "/tmp/webshop",
+				folder: ${JSON.stringify(folder)},
 			});`,
 		)) as { workspace: WorkspaceId };
 		const line = (await store.workspace(made.workspace, context))!;
@@ -91,7 +95,9 @@ describe("the project make", () => {
 			await script(
 				`return await tools.pi__coding__project__make({ workspace: "${none}", name: "x", folder: "/tmp/x" });`,
 			),
-			{ error: `Error: ${none} is no place you have a role in (pi__things__workspace__workspaces lists them)` },
+			{
+				error: `Error: ${none} is no place you have a role in (pi__things__workspace__workspaces lists them; pi__things__workspace__ask_role asks for one)`,
+			},
 		);
 	});
 
@@ -110,11 +116,13 @@ describe("the project make", () => {
 		);
 		const agents = { kind: "agent", session: sessionOf(h.workspace) } as const;
 		await store.setRole({ workspace: mine, party: agents, role: "editor", source: by, by }, context);
+		const folder = join(t.home, "secret");
+		await mkdir(folder);
 		const made = (await script(
 			`return await tools.pi__coding__project__make({
 				workspace: "${mine}",
 				name: "secret",
-				folder: "/tmp/secret",
+				folder: ${JSON.stringify(folder)},
 				private: true,
 			});`,
 		)) as { workspace?: WorkspaceId; error?: string };

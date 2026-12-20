@@ -3,13 +3,13 @@
 // it two things, each one step of the window's sign-in (WindowState.swift): whether the Pi runs and on which port
 // (`status`: the effect `ask`), and a fresh one-time owner link (the sign-in plugin's command `owner-link`: the effect
 // `redeem`), which the app redeems to sign the Pi's data store in as the owner (PageSignIn.swift). The start's model
-// asks it too, at launch and at the person's Start Pi, before it starts a Pi (LocalPi.swift).
+// asks it too, at launch and at the person's Start Pi, before it starts a Pi (LocalPi.swift). The directory's sources
+// run the Radius plugin's commands through it (RadiusCommands.swift): any server command, by its name, with its
+// arguments, its answer's value decoded as the caller reads it.
 //
-// The answer decides which origin the window trusts, so the app first makes sure the socket is the owner's, as p4 does
-// with its data directory (`apps/p4/src/files.ts`): the directory is this user's and private (no access for group or
-// others), and the process that accepted the connection runs as this user (`getpeereid`).
+// The answer decides which origin the window trusts: the exchange (LocalSocket.swift) first makes sure the socket is
+// the owner's.
 
-import Darwin
 import Foundation
 
 /// Why the channel gave no answer the app can use.
@@ -18,6 +18,8 @@ enum CommandChannelError: Error, Equatable {
 	case noPi
 	/// The Pi is starting: it has no port yet, or its plugins (the owner link's among them) are not loaded yet.
 	case starting
+	/// The Pi has no server command of that name: a p4 without the plugin that contributes it.
+	case unknownCommand(String)
 	/// The holder did not answer in time.
 	case silent
 	/// The data directory or the process holding its socket is not this user's alone.
@@ -28,10 +30,10 @@ enum CommandChannelError: Error, Equatable {
 }
 
 /// The command channel of the Pi in a data directory.
-struct CommandChannel {
+struct CommandChannel: Hashable {
 	let dataDirectory: URL
 
-	/// How long one question may take, connecting included: as long as `p4` gives its server (`ASK_MS`).
+	/// How long one question may take, connecting included: as long as `pi-roam` gives its server (`ASK_MS`).
 	static let timeout = Duration.seconds(5)
 
 	/// Asks whether the Pi runs, and gives the origin of its page: `http://127.0.0.1:<port>`.
@@ -57,135 +59,81 @@ struct CommandChannel {
 	/// Off the caller's actor (`@concurrent`), like all the reading and checking of the answer: the caller
 	/// gets the link.
 	@concurrent func ownerLink(for origin: URL) async throws -> URL {
-		// Asking for a link uses up the one before: a sign-in given up meanwhile (a window closed) asks for none.
-		try Task.checkCancellation()
-		let answer = try await ask(#"{"kind":"command","name":"owner-link"}"#)
-		// A command asked while the Pi's plugins load is answered with its status again (p4's `server.ts`).
-		if answer["kind"] as? String == "starting" { throw CommandChannelError.starting }
-		guard answer["kind"] as? String == "answer", let text = answer["value"] as? String, let link = URL(string: text)
-		else {
-			throw CommandChannelError.unexpected("owner-link answered \(answer["kind"] ?? "nothing")")
+		// Asking for a link uses up the one before: a sign-in given up meanwhile (a window closed) asks for none, as the
+		// exchange writes nothing once the task was cancelled.
+		let text = try await run("owner-link", as: String.self)
+		guard let link = URL(string: text) else {
+			throw CommandChannelError.unexpected("an owner-link answer without a link")
 		}
 		// The owner link's page on the Pi's own origin, with its token: the app redeems it there, from the Pi's
-		// document, and nowhere else.
+		// document, and nowhere else. Under either of p4's own prefixes: Pi Roam names it under `/_p4/` until step 2 of
+		// the rename, then `/_pi-roam/`.
 		guard link.scheme == "http", link.host() == "127.0.0.1", link.port == origin.port,
-			link.path() == "/_p4/sign-in/owner/", link.fragment()?.isEmpty == false
+			PageRoute.ownPrefixes.contains(where: { link.path() == "\($0)sign-in/owner/" }),
+			link.fragment()?.isEmpty == false
 		else { throw CommandChannelError.unexpected("an owner link that is not the Pi's") }
 		return link
 	}
 
-	/// Sends `request` (one JSON object) as one line and reads one JSON object back, where `origin` and `ownerLink`
-	/// run: off the caller's actor.
+	/// Runs the Pi's server command `name` with the arguments `args` (none: the command takes none) and gives the value
+	/// it answered, decoded as `Value`.
+	///
+	/// A trust boundary: `unknown` is `unknownCommand`; an answer that is no command's (a status, `failed`) or whose
+	/// value does not decode as `Value` is `unexpected`; the caller checks the value's own rules. Off the caller's actor (`@concurrent`).
+	@concurrent func run<Value: Decodable & Sendable>(
+		_ name: String, args: [String: String]? = nil, as: Value.Type
+	) async throws -> Value {
+		let encoder = JSONEncoder()
+		// Sorted, without escaped slashes: one request is one line, the same for the same command.
+		encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+		let request = String(decoding: try encoder.encode(CommandRequest(name: name, args: args)), as: UTF8.self)
+		let data = try await exchange(request)
+		let decoder = JSONDecoder()
+		guard let kind = try? decoder.decode(AnswerKind.self, from: data) else {
+			throw CommandChannelError.unexpected("no JSON object")
+		}
+		// A command asked while the Pi's plugins load is answered with its status again (p4's `server.ts`).
+		if kind.kind == "starting" { throw CommandChannelError.starting }
+		if kind.kind == "unknown" { throw CommandChannelError.unknownCommand(name) }
+		guard kind.kind == "answer" else {
+			throw CommandChannelError.unexpected("\(name) answered \(kind.kind ?? "nothing")")
+		}
+		guard let answered = try? decoder.decode(AnsweredValue<Value>.self, from: data) else {
+			throw CommandChannelError.unexpected("\(name) answered no value the app reads")
+		}
+		return answered.value
+	}
+
+	/// Sends `request` (one JSON object) as one line and reads one JSON object back, where `origin` and `run` run: off
+	/// the caller's actor.
 	private func ask(_ request: String) async throws -> [String: Any] {
-		let data = try await Self.exchange(
-			in: dataDirectory.path(percentEncoded: false), line: Data("\(request)\n".utf8), timeout: Self.timeout)
 		// A trust boundary: the answer of a process of this user's, checked by `exchange`.
-		guard let answer = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+		guard let answer = try? JSONSerialization.jsonObject(with: try await exchange(request)) as? [String: Any] else {
 			throw CommandChannelError.unexpected("no JSON object")
 		}
 		return answer
 	}
 
-	/// One exchange on the socket of the data directory `directory`, once it is shown to be this user's: writes `line`,
-	/// reads up to the first newline, all within `timeout` from the start.
-	///
-	/// Off the caller's actor (`@concurrent`): it blocks its thread for up to `timeout`.
-	@concurrent static func exchange(in directory: String, line: Data, timeout: Duration) async throws -> Data {
-		let deadline = ContinuousClock.now + timeout
-		try checkOwnersDirectory(directory)
-		// Joined as a URL: a directory's path may end with a slash, and a socket's path has no byte to spare for two.
-		let socket = URL(filePath: directory, directoryHint: .isDirectory).appending(path: "server.sock")
-		let fd = try connected(to: socket.path(percentEncoded: false))
-		defer { close(fd) }
-		var peer = uid_t()
-		var group = gid_t()
-		guard getpeereid(fd, &peer, &group) == 0, peer == getuid() else { throw CommandChannelError.notOwners }
-		try line.withUnsafeBytes { buffer in
-			var sent = 0
-			while sent < buffer.count {
-				try wait(fd, for: Int16(POLLOUT), until: deadline)
-				let n = write(fd, buffer.baseAddress! + sent, buffer.count - sent)
-				guard n > 0 else { throw CommandChannelError.noPi }
-				sent += n
-			}
-		}
-		var answer = Data()
-		var chunk = [UInt8](repeating: 0, count: 4096)
-		while true {
-			try wait(fd, for: Int16(POLLIN), until: deadline)
-			let n = read(fd, &chunk, chunk.count)
-			// The holder went away before it answered.
-			guard n > 0 else { throw CommandChannelError.noPi }
-			let end = chunk[0..<n].firstIndex(of: UInt8(ascii: "\n"))
-			answer.append(contentsOf: chunk[0..<(end ?? n)])
-			if answer.count > 1 << 20 { throw CommandChannelError.unexpected("an answer over 1 MiB") }
-			if end != nil { return answer }
-		}
+	/// Sends `request` (one JSON object) as one line and gives the line that came back.
+	private func exchange(_ request: String) async throws -> Data {
+		try await LocalSocket.exchange(
+			in: dataDirectory.path(percentEncoded: false), line: Data("\(request)\n".utf8), timeout: Self.timeout)
 	}
+}
 
-	/// Throws `notOwners` unless `directory` is this user's and private; `noPi` when it does not exist.
-	private static func checkOwnersDirectory(_ directory: String) throws {
-		var info = stat()
-		guard stat(directory, &info) == 0 else { throw CommandChannelError.noPi }
-		guard info.st_uid == getuid(), info.st_mode & 0o077 == 0 else { throw CommandChannelError.notOwners }
-	}
+/// A command's request on the channel: `{"kind":"command","name":…,"args":…}`.
+private struct CommandRequest: Encodable {
+	let kind = "command"
+	let name: String
+	let args: [String: String]?
+}
 
-	/// A socket connected to the Unix socket at `path`, which may be longer than the `sun_path` of `sockaddr_un` (up to
-	/// `longestSocketPath` bytes).
-	private static func connected(to path: String) throws -> Int32 {
-		let address = try socketAddress(path)
-		let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
-		guard fd >= 0 else { throw CommandChannelError.unexpected("socket: \(errno)") }
-		let result = address.withUnsafeBytes { buffer in
-			Darwin.connect(fd, buffer.baseAddress!.assumingMemoryBound(to: sockaddr.self), socklen_t(buffer.count))
-		}
-		guard result == 0 else {
-			let error = errno
-			close(fd)
-			// As p4 reads them: no file, a file nobody listens on, or no socket there.
-			if [ENOENT, ECONNREFUSED, ENOTSOCK].contains(error) { throw CommandChannelError.noPi }
-			throw CommandChannelError.unexpected("connect: \(error)")
-		}
-		var noSignal: Int32 = 1
-		setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSignal, socklen_t(MemoryLayout<Int32>.size))
-		return fd
-	}
+/// The kind of an answer on the channel.
+private struct AnswerKind: Decodable {
+	let kind: String?
+}
 
-	/// Where `sun_path` starts in a Unix socket's address: after `sun_len` and `sun_family`.
-	private static let pathOffset = MemoryLayout<sockaddr_un>.offset(of: \.sun_path)!
-
-	/// The longest socket path `connected` takes, in bytes: a Unix socket's address is at most `SOCK_MAXADDRLEN` (255)
-	/// bytes, its path's terminating NUL included.
-	static let longestSocketPath = Int(SOCK_MAXADDRLEN) - pathOffset - 1
-
-	/// The Unix socket address of `path`, as long as its path needs: `sockaddr_un`'s `sun_path` holds 103 bytes, and a
-	/// Pi's data directory in `~/Library/Application Support/Pi/Pis` can be longer (`packages/env/docs/paths.md`,
-	/// "Short links for long socket paths").
-	///
-	/// Darwin takes a larger address up to `SOCK_MAXADDRLEN` bytes, its length in `sun_len` and the call's length
-	/// alike. The NUL is part of the length: the kernel copies the path as a C string.
-	private static func socketAddress(_ path: String) throws -> [UInt8] {
-		let bytes = Array(path.utf8)
-		guard bytes.count <= longestSocketPath else {
-			throw CommandChannelError.unexpected(
-				"the socket path is \(bytes.count) bytes, longer than the \(longestSocketPath) a socket address holds")
-		}
-		var address = [UInt8](repeating: 0, count: pathOffset + bytes.count + 1)
-		address[0] = UInt8(address.count)  // sun_len
-		address[1] = UInt8(AF_UNIX)  // sun_family
-		address.replaceSubrange(pathOffset..<pathOffset + bytes.count, with: bytes)
-		return address
-	}
-
-	/// Waits until `fd` is ready for `events`, or throws `silent` once `deadline` passed.
-	private static func wait(_ fd: Int32, for events: Int16, until deadline: ContinuousClock.Instant) throws {
-		var entry = pollfd(fd: fd, events: events, revents: 0)
-		while true {
-			let left = deadline - ContinuousClock.now
-			guard left > .zero else { throw CommandChannelError.silent }
-			let ready = poll(&entry, 1, Int32(left / .milliseconds(1)))
-			if ready > 0 { return }
-			if ready < 0, errno != EINTR { throw CommandChannelError.unexpected("poll: \(errno)") }
-		}
-	}
+/// A command's answer on the channel with its value.
+private struct AnsweredValue<Value: Decodable>: Decodable {
+	let value: Value
 }

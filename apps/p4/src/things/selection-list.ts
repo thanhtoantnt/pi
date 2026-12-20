@@ -1,11 +1,8 @@
-// A registered Selection as a page or server code lists it (target §14, "Selections"): `serveSelections`, through
-// which a plugin registers the Selections its screens show (`Selections`, one contributor object per Selection,
-// `<selection>.selection`), and `SelectionList`, one list object per screen, admitted for a person present in its
-// workspace (a Selection of thing kinds: an owner) or the server (present everywhere), its rows a Chord list
-// (`self.list`) over the ordered member of its source object (`SelectionSource`, one per key: registered name,
-// workspace and the caller). The source attaches to the World's view of that key, shared by every screen with an equal
-// key; its rows are the cached records themselves, projected only for what a window shows (Chord's ordered source over
-// the owner's values). Time windows age rows out in the World (`expiries.ts`): no param of the list moves with time.
+// A registered Selection as a page or server code lists it (target §14, "Selections").
+// Admitted for a person present in its workspace (a Selection of thing kinds: an owner) or the server.
+// Its source attaches to the World's view of its key, shared by every screen with an equal key; its rows are the
+// cached records themselves, projected only for what a window shows. Time windows age rows out in the World: no param
+// of the list moves with time.
 
 import {
 	type Admission,
@@ -58,7 +55,7 @@ export function serveSelections(host: FacetHost<P4Principal>, selections: readon
 }
 
 /** How many rows a list's first page and each `more` take (target §14: a page of 50). */
-const PAGE = 50;
+export const SELECTION_PAGE = 50;
 
 /**
  * The rows of a registered Selection as `callerKey` (a person's or the server's) sees it under `workspace`: the World's
@@ -105,7 +102,7 @@ export function serveSelectionList(host: FacetHost<P4Principal>): void {
 		SelectionList,
 		({ selection, workspace }, principal, _admitted, self) => {
 			const source = self.get(SelectionSource, { selection, workspace, callerKey: callerKey(principal) });
-			const list = self.list("rows", source.rows, { first: PAGE });
+			const list = self.list("rows", source.rows, { first: SELECTION_PAGE });
 			return { list: list.value, more: (ctx) => list.more(ctx) };
 		},
 		{ admit: admitSelection },

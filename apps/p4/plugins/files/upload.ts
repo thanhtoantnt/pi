@@ -1,16 +1,14 @@
-// The upload route (`PUT /x/pi.files/upload/<workspace>/<machine>/<path…>`, `uploadPath`, the bytes as the body, at
-// most `FILES_UPLOAD_MAX`): a file landed whole in a folder, for the person the request is signed in as (the single-use
-// URL `Files.upload` answers, or a bearer token). It starts as every transfer does (`transfer.ts`: Files held as that
-// person, 403 when refused), places the folder and the new entry (the address's last name) as `upload` does, and lands
-// the body (`land`): into a temp file of a fixed-length unique name in the target's folder (one append per chunk), then
-// renamed onto the target (replacing what is there, a link itself), then the folder flushed. The rename is the point
-// of no return: before it, a loss of the hold (Use withdrawn, checked between chunks; an append under way is not cut),
-// a body cut short or any failure removes the temp file by its name and lands nothing (a loss answers 403); after it,
-// the file has landed, and a failing flush is reported, never refused. A machine lost mid-upload can't remove its temp
-// file: the failed removal is reported. Someone who replaced the temp file by that name meanwhile loses it: a residual
-// race, as whoever can do it has a shell there.
+// The upload route (`PUT /x/pi.files/upload/<workspace>/<machine>/<path…>`): a file landed whole in a folder; for a
+// person with Read alone only at the address `Files.attach` answered them (its slot, `AttachSlots`: a new name in the
+// place's uploads folder, used up by its landing), 403 anywhere else, whatever signs the request in (a bearer, a
+// cookie, a URL token): Read never lands over a file, and two attachments land as two files.
+// The body goes into a temp file in the target's folder, is renamed onto the target, then the folder is flushed. The
+// rename is the point of no return: before it, a loss of the hold (checked between chunks; an append under way is not
+// cut), a body cut short or any failure removes the temp file and lands nothing; after it the file has landed, and a
+// failing flush is reported, never refused. A machine lost mid-upload can't remove its temp file: the failed removal is
+// reported. Someone who replaced the temp file meanwhile loses it: a residual race, as whoever can do it has a shell
+// there.
 
-import { randomUUID } from "node:crypto";
 import {
 	BACKGROUND_CONTEXT,
 	type Context,
@@ -18,14 +16,20 @@ import {
 	contribute,
 	type FacetHost,
 	isChordError,
+	lastName,
 	type P4Principal,
+	parentPath,
 	type Reference,
 	reportError,
+	uuidv7,
 } from "@earendil-works/p4/v1";
+import type { MachineId } from "@earendil-works/p4/v1/environments";
 import { Http, type HttpRequest, type HttpResponse, Things } from "@earendil-works/p4/v1/server";
 import { MachineConnections, type MachineHost, type MachineKeep } from "@earendil-works/p4/v1/server/environments";
+import { AttachSlots } from "./attach-slots.ts";
 import { FILES_UPLOAD_MAX } from "./contract.ts";
-import { UPLOAD_PATH } from "./own.ts";
+import { FileChanges } from "./folder-listing.ts";
+import { SLOT_PARAM, UPLOAD_PATH } from "./own.ts";
 import { joined, must, placedIn } from "./places.ts";
 import { filesPlugin } from "./plugin.ts";
 import { startTransfer } from "./transfer.ts";
@@ -54,17 +58,23 @@ async function upload(
 ): Promise<HttpResponse> {
 	const started = await startTransfer(request.params, things, keep, ctx);
 	if (started.kind === "refused") return started.response;
-	const { at, path, lost, working, release } = started.transfer;
-	// The address names the new file: its folder and its name (the router refuses `.`, `..` and `/` in a name).
-	const slash = path.lastIndexOf("/");
-	const folder = slash === 0 ? "/" : path.slice(0, slash);
-	const name = path.slice(slash + 1);
+	const { at, machine, access, path, lost, working, release } = started.transfer;
+	// The address names the new file: its folder and its name (the router refuses `.`, `..` and `/` in a name). A full
+	// path (`startTransfer` checked it) has a folder; a root has no name to make.
+	const folder = parentPath(path)!;
+	const name = lastName(path);
 	if (name === "") {
 		release();
 		return { kind: "error", status: 400 };
 	}
 	try {
-		await land(at, await placedIn(at, folder, name, working), request.body(FILES_UPLOAD_MAX), lost, working);
+		const target = await placedIn(at, folder, name, working);
+		const secret = request.query.get(SLOT_PARAM) ?? "";
+		if (access.kind === "read" && !(await slotTaken(machine, target.path, secret, ctx))) {
+			return { kind: "error", status: 403 };
+		}
+		await land(at, target, request.body(FILES_UPLOAD_MAX), lost, working);
+		await told(machine, target, ctx);
 		return { kind: "json", value: {} };
 	} catch (error) {
 		if (lost.aborted && ctx.abortSignal?.aborted !== true) return { kind: "error", status: 403 };
@@ -77,9 +87,47 @@ async function upload(
 }
 
 /**
+ * Tells `machine`'s `FileChanges` of a landing at `target`, so its folder's listings and the file's shown views read it
+ * again. The file has landed whatever this does: a failure is reported, never the upload's.
+ */
+async function told(
+	machine: MachineId,
+	target: { readonly folder: string; readonly path: string },
+	ctx: Ctx,
+): Promise<void> {
+	try {
+		const changes = await ctx.get(FileChanges, { machine });
+		try {
+			await changes.tell({ path: target.path, folder: target.folder }, ctx);
+		} finally {
+			changes.release();
+		}
+	} catch (error) {
+		reportError(`files: a landing at ${target.path} was not told to its readers`, error, BACKGROUND_CONTEXT);
+	}
+}
+
+/**
+ * Whether the person `ctx` acts as may land at `path` on `machine` with Read alone: `Files.attach` answered them that
+ * address, whose `secret` the request carries (its slot, used up now).
+ */
+async function slotTaken(machine: MachineId, path: string, secret: string, ctx: Ctx): Promise<boolean> {
+	// Pi Roam's server signs requests in as its principals only.
+	const person = ctx.principal as P4Principal | undefined;
+	// `Files` let only a person in (the transfer holds it as the request's principal).
+	if (person?.kind !== "person") return false;
+	const slots = await ctx.get(AttachSlots, {});
+	try {
+		return await slots.take({ machine, path, person: person.person, secret }, ctx);
+	} finally {
+		slots.release();
+	}
+}
+
+/**
  * Lands `body` as `target.path` in its folder on `at`, in `working` (cut by `lost`, the loss of the hold): through a
- * temp file beside it, renamed onto it once all of it came. Rejects before the rename, having removed the temp file
- * (a failed removal reported); resolves once the rename succeeded, the folder's flush done or its failure reported.
+ * temp file beside it, renamed onto it once all of it came. Rejects before the rename, having removed the temp file (a
+ * failed removal reported); resolves once the rename succeeded, the folder's flush done or its failure reported.
  */
 export async function land(
 	at: MachineHost,
@@ -89,7 +137,7 @@ export async function land(
 	working: Context,
 ): Promise<void> {
 	// A fixed length, whatever the target's name: any name up to the machine's longest fits.
-	const temp = joined(target.folder, `.p4-upload-${randomUUID()}`);
+	const temp = joined(target.folder, `.p4-upload-${uuidv7()}`);
 	try {
 		must(await at.env.writeFile(temp, new Uint8Array(), working));
 		for await (const chunk of body) {

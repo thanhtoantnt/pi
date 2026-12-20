@@ -1,17 +1,8 @@
-// Kinds of things (target §3): `defineThing` declares a kind once, as data. Its members and ticks are one Chord
-// contract (`Kind.contract`, decision 172), made here with the things layer's params `{ workspace, thing }`, its host
-// address and its admission, plus the `name` every reference has; the things layer keeps its own data beside it
-// (`info`: whom each tick is for and the lowest rung that has it, the kind's rung table, who may make things of the
-// kind (`make`), whether a nearer one overrides, the make input, the plugin's seeded thing, the interface it implements
-// and its chain of versions). A
-// kind implementing an interface (target §7) has the interface's members and ticks merged into its declaration before
-// its contract is made, under two tick rules (a plain interface member stays plain; a kind adds nothing to an interface
-// tick) and with every inherited name reserved. A kind's next version is `Kind.evolve(editor, data?)`: Chord's `evolve`
-// on the contract (its edits recorded, a kind's own refused where they touch its interface's part), with
-// `data.implements` its interface's later steps replayed first, the things data carried and overridden. Declaration
-// policy Chord can't know (audience and rung over the closure, labels required: `declaration.ts`, shared with
-// interfaces; the interface rules: here) is checked in the types and
-// at declaration. Data only: kinds' contract files import it, on every host.
+// Kinds of things (`defineThing`, target §3): a kind declared once, as data; its members and ticks one Chord contract.
+// A kind implementing an interface (target §7) has the interface's members and ticks merged before its contract is
+// made: a plain interface member stays plain, a kind adds nothing to an interface tick, every inherited name reserved;
+// its own `evolve` edits are refused where they touch the interface's part. Declaration policy Chord can't know is
+// checked in the types and at declaration. Data only: kinds' contract files import it, on every host.
 
 import {
 	type Brand,
@@ -32,7 +23,6 @@ import {
 	type TickName,
 	tickMapping,
 	ticksOf,
-	type ViewId,
 } from "@earendil-works/p4/v1";
 import type { Remote, ThingRemoteContract, ThingRemoteInput } from "../api/v1/shared/plugin.ts";
 import { THING_PARAMS, ThingAdmission, type TickFor } from "./contract.ts";
@@ -57,6 +47,7 @@ import {
 	changesOf,
 	type EditOp,
 	forwarding,
+	hereOf,
 	historyOf,
 	type InterfaceData,
 	type InterfaceIdentity,
@@ -83,13 +74,15 @@ import { checkNextSummary, type SummaryDeclaration } from "./summary.ts";
 
 /**
  * A tick as a kind declares it: its label (required here, optional in Chord), whom it is for (`all` when left out),
- * the lowest rung that has it (Admin's when left out) and the members and ticks it gives (none: a tick that gives no
- * member, granted by its own name).
+ * the lowest rung that has it (Admin's when left out), whether that rung is read at the place a thing is opened through
+ * (`here`, target §11: `false` when left out; a here tick gives no member) and the members and ticks it gives (none: a
+ * tick that gives no member, granted by its own name).
  */
 export type TickDeclaration = {
 	readonly label: MessageData;
 	readonly for?: TickFor;
 	readonly atLeast?: AtLeast;
+	readonly here?: boolean;
 	readonly gives?: readonly string[];
 };
 
@@ -120,27 +113,30 @@ export type KindInfo = {
 	readonly for: Readonly<Record<string, TickFor>>;
 	/** The reach of each tick of the contract's current version: the lowest rung that has it, the plugin roles too. */
 	readonly atLeast: Readonly<Record<string, Reach>>;
+	/**
+	 * Whether each tick of the contract's current version is read at the place a thing is opened through (target §11,
+	 * "A thing from above"): by the role there, uncapped.
+	 */
+	readonly here: Readonly<Record<string, boolean>>;
 	/** The plugin roles its ticks name (its own and its interface's), with their labels (`KindView.roles`). */
 	readonly roles: readonly RoleValue[];
 	/** Its rung table (`rung-table.ts`), computed once with the kind. */
 	readonly table: RungTable;
 	/** Who may make one (`undefined`: only its plugin's server code). */
 	readonly make: Make | undefined;
-	/** Whether a nearer one overrides those above, one per place. */
+	/**
+	 * Whether a nearer one overrides those above, one per place (otherwise the kind adds up: every one on the path
+	 * applies, any number per place).
+	 */
 	readonly override: boolean;
 	/**
-	 * Whether a place holds at most one of it, all of them on the path applying (an additive kind otherwise: hideable,
-	 * hidden by a quiet place); `override` implies one per place (`onePerPlace`).
+	 * Whether its things only shape workspaces made below the place they live in (session defaults): none lives in a
+	 * workspace that holds no workspaces (`appliesOnlyBelow`).
 	 */
-	readonly onePerPlace: boolean;
+	readonly appliesOnlyBelow: boolean;
 	/** The schema of what the make step hands over (an object; `obj({})` when nothing is asked). */
 	readonly input: Schema;
 	readonly seed: SeedDeclaration | undefined;
-	/**
-	 * The ids of its views, in order (the first is its default): what its `thingPage` registers, exactly (target §5).
-	 * Page data, not versioned: every version keeps them.
-	 */
-	readonly views: readonly string[];
 	/** The interface it implements at its current version (`undefined`: none, for its whole history). */
 	readonly interface: ThingInterface | undefined;
 	/** Its rows' summary (target §14; `undefined`: none). */
@@ -151,11 +147,6 @@ export type KindInfo = {
 	 */
 	readonly versions: readonly KindVersion[];
 };
-
-/** Whether a place holds at most one thing of `kind`: one declared so, or an `override` kind. */
-export function onePerPlace(kind: Pick<KindInfo, "override" | "onePerPlace">): boolean {
-	return kind.override || kind.onePerPlace;
-}
 
 /**
  * One version of a kind: its contract handle, the interface version it implemented, and what it changed from the
@@ -168,16 +159,17 @@ export type KindVersion = {
 };
 
 /**
- * The things layer's data a kind's next version may change (`Kind.evolve`'s `data`): `for` and `atLeast` typed by the
- * next version's own tick names `T` (an interface's come with the interface, refused at declaration too), who may make
- * one, a new make input `I` (its type the next kind's).
+ * The things layer's data a kind's next version may change (`Kind.evolve`'s `data`): `for`, `atLeast` and `here` typed
+ * by the next version's own tick names `T` (an interface's come with the interface, refused at declaration too), who
+ * may make one, a new make input `I` (its type the next kind's).
  */
 export type KindData<T extends string = string, I extends Schema = Schema> = {
 	readonly for?: { readonly [K in T]?: TickFor };
 	readonly atLeast?: { readonly [K in T]?: AtLeast };
+	readonly here?: { readonly [K in T]?: boolean };
 	readonly make?: MakeDeclaration;
 	readonly override?: boolean;
-	readonly onePerPlace?: boolean;
+	readonly appliesOnlyBelow?: boolean;
 	readonly input?: I;
 	readonly seed?: SeedDeclaration;
 	/** A new summary: a higher version with `migrate` (`summary.ts`), or the one before. */
@@ -351,7 +343,7 @@ type NotLater = {
  * `defineThing` types a kind implementing none; the default `unknown` stands for any, as consumers take a kind), and
  * how to make its next version.
  */
-export type ThingKind<C extends Contract = Contract, I = unknown, F = unknown, W extends ViewIds = ViewIds> = {
+export type ThingKind<C extends Contract = Contract, I = unknown, F = unknown> = {
 	/** What it is, beside an interface where a helper takes either (`thingHarness`). */
 	readonly kind: "thing";
 	readonly name: KindName;
@@ -361,8 +353,6 @@ export type ThingKind<C extends Contract = Contract, I = unknown, F = unknown, W
 	readonly "~input"?: I;
 	/** The interface it implements (type only: `info.interface` at runtime). */
 	readonly "~interface"?: F;
-	/** Its view ids, in order (type only: `info.views` at runtime), which type its `thingPage` and `ThingPart`. */
-	readonly "~views"?: W;
 	/**
 	 * The kind's next version: its contract `evolve(contract, edit)` (member and tick edits; `name` kept, its
 	 * interface's part untouched), its things data carried over and overridden by `data` (typed by the next version's
@@ -373,7 +363,7 @@ export type ThingKind<C extends Contract = Contract, I = unknown, F = unknown, W
 		data?: KindData<Exclude<TickName<Next<C, E>>, keyof Inherited<F>["ticks"]>, In> & {
 			readonly implements?: undefined;
 		},
-	): ThingKind<Next<C, E>, [In] extends [never] ? I : Static<In>, F, W>;
+	): ThingKind<Next<C, E>, [In] extends [never] ? I : Static<In>, F>;
 	/**
 	 * The kind's next version implementing `implements`, a later version of its interface: the interface's steps
 	 * applied to its contract first (Chord's own edits, as the interface recorded them), then the kind's own `edit`, in
@@ -389,16 +379,12 @@ export type ThingKind<C extends Contract = Contract, I = unknown, F = unknown, W
 	): ThingKind<
 		Next<C, WithChanges<E, InterfaceChanges<F, IC>>>,
 		[In] extends [never] ? I : Static<In>,
-		ThingInterface<IC>,
-		W
+		ThingInterface<IC>
 	>;
 };
 
-/** A kind's view ids, in order. */
-export type ViewIds = readonly ViewId[];
-
 /**
- * The id of a thing of kind or interface `K` (`IdOf<typeof NotesKind>`): a `ThingId` that also carries `K`'s name, and
+ * The id of a thing of kind or interface `K` (`IdOf<typeof DocumentKind>`): a `ThingId` that also carries `K`'s name, and
  * for a kind the name of the interface it implements, so it passes where its interface's id belongs and nowhere a
  * thing of another kind's does. Generic code (lists, ticks) keeps `ThingId`; `idOf(Kind, row)` narrows a mixed row.
  * For one kind or interface: a union's is `IdOfEither` (written as `IdOf`, it would be an id of all of them).
@@ -447,7 +433,7 @@ export function idOf<K extends Pick<AnyKind, "name" | "contract" | "~input"> | T
  * A kind as the host helpers and the holding take it: its name, contract, data and input's type. Not `ThingKind`
  * itself: its `evolve` is typed by its own contract and interface, which `ThingKind<Contract>` can't stand for.
  */
-export type AnyKind = Pick<ThingKind, "kind" | "name" | "contract" | "info" | "~input" | "~views">;
+export type AnyKind = Pick<ThingKind, "kind" | "name" | "contract" | "info" | "~input">;
 
 /** The state a kind's contract has: its own, and `name`. */
 type WithName<S extends States> = S & NameState;
@@ -501,7 +487,6 @@ export type Declaration<
 	T extends ChordTicks,
 	I extends Schema,
 	F = undefined,
-	W extends ViewIds = readonly [],
 > = {
 	readonly implements?: F;
 	readonly version: V;
@@ -518,24 +503,33 @@ export type Declaration<
 			T
 		>["ticks"]
 	> & {
-		readonly [K in keyof T]: { readonly label: MessageData; readonly for?: TickFor; readonly atLeast?: AtLeast };
+		readonly [K in keyof T]: {
+			readonly label: MessageData;
+			readonly for?: TickFor;
+			readonly atLeast?: AtLeast;
+			readonly here?: boolean;
+		};
 	} & PlainStaysPlain<T, PlainOf<F>>;
 	/** Who may make one (left out: only its plugin's server code). */
 	readonly make?: MakeDeclaration;
-	/** Whether a nearer one overrides those above, one per place (`false` when left out). */
+	/**
+	 * Whether a nearer one overrides those above (`false` when left out: the kind adds up, every one from Pi down
+	 * applying, any number per place, each hideable at a place below). An `override` kind: one per place (a second make
+	 * or a move into a place with one is refused), the nearest shown applies, and hiding one from above at a place hides
+	 * the kind from above there and below (Override here, Disable here).
+	 */
 	readonly override?: boolean;
 	/**
-	 * Whether a place holds at most one of it (`false` when left out): every one on the path applies, Pi's first, the
-	 * nearest last (instructions: Pi's, a project's, a session's); a second make or a move into a place with one is
-	 * refused. An `override` kind is one per place whatever this says.
+	 * Whether its things only shape workspaces made below the place they live in (`false` when left out): session
+	 * defaults, read when a session is made below. None lives in a workspace that holds no workspaces (a leaf, a
+	 * session): `makes` leaves it out there, and a make there (also with a new workspace) or a move there is refused
+	 * (`appliesOnlyBelow`).
 	 */
-	readonly onePerPlace?: boolean;
+	readonly appliesOnlyBelow?: boolean;
 	readonly input?: I;
 	readonly seed?: SeedDeclaration<Static<I>>;
 	/** Its rows' summary (`defineSummary`, target §14), shown to anyone who sees a row of it. */
 	readonly summary?: SummaryDeclaration;
-	/** Its view ids, in order (the first is its default): its `thingPage` registers exactly these. None by default. */
-	readonly views?: W;
 };
 
 /** The contract of a kind declared with these members and ticks, implementing `F` (its members and ticks merged in). */
@@ -560,8 +554,10 @@ export type MergedContract<
  * Declares kind `name` (`<plugin>.<kind>`, made by `plugin(...).thing` with Chord's `remote`, which `/v1` doesn't
  * export): the interface it implements (none by default: then never), its members (`state`, `methods`, `events`; `name`
  * is on every reference and may not be declared), its `ticks` (each a label, whom it is for, and what it gives: members
- * and other ticks, the interface's too, and the lowest rung that has it), who may make its things (`make`: none by
- * default, only its plugin), whether a nearer one overrides (`override`, `false`), the make step's input (`obj({})`)
+ * and other ticks, the interface's too, the lowest rung that has it and whether that rung is read at the place a thing
+ * is opened through), who may make its things (`make`: none by
+ * default, only its plugin), whether a nearer one overrides (`override`, `false`), whether it only shapes workspaces
+ * made below (`appliesOnlyBelow`, `false`), the make step's input (`obj({})`)
  * and the plugin's seeded thing. An interface's members and ticks are merged into the kind's contract.
  */
 export function defineThing<
@@ -573,12 +569,11 @@ export function defineThing<
 	const E extends Events = Record<never, never>,
 	const I extends Schema = ReturnType<typeof obj<Record<never, never>>>,
 	const F extends ThingInterface | undefined = undefined,
-	const W extends ViewIds = readonly [],
 >(
 	name: N,
-	declaration: Declaration<N, V, S, M, E, T, I, F, W>,
+	declaration: Declaration<N, V, S, M, E, T, I, F>,
 	remote: Remote,
-): ThingKind<MergedContract<N, V, S, M, E, T, F>, Static<I>, F, W> {
+): ThingKind<MergedContract<N, V, S, M, E, T, F>, Static<I>, F> {
 	// Declaration policy JavaScript callers can skip (the types refuse it): `name` is the things layer's, on every
 	// reference.
 	if (Object.hasOwn(declaration.state ?? {}, "name"))
@@ -609,6 +604,7 @@ export function defineThing<
 		name: name as string as KindName,
 		contract,
 		for: forOf(ticks, {}),
+		here: hereOf(ticks),
 		atLeast: {
 			...reachesOf(name, atLeastOf(own)),
 			...(face === undefined
@@ -618,18 +614,14 @@ export function defineThing<
 		roles: mergedRoles(face?.data.roles ?? [], rolesOf(Object.values(atLeastOf(own)))),
 		make: makeOf(declaration.make, name),
 		override: declaration.override ?? false,
-		onePerPlace: declaration.onePerPlace ?? false,
+		appliesOnlyBelow: declaration.appliesOnlyBelow ?? false,
 		input: declaration.input ?? obj({}),
 		seed: declaration.seed,
-		views: declaration.views ?? NO_VIEWS,
 		interface: face,
 		summary: declaration.summary,
 		versions: [{ contract, implements: face?.identity, changes: NO_CHANGES }],
 	});
 }
-
-/** A kind's views when it declares none. */
-const NO_VIEWS: ViewIds = [];
 
 /** A first version's changes: none. */
 const NO_CHANGES: StepChanges = new Set();
@@ -667,14 +659,19 @@ function checkImplements(
 }
 
 /**
- * Refuses a `for` or an `atLeast` naming a tick of interface `data`: its audiences and rungs come with it, on every
- * version (`defineThing`, `Kind.evolve`).
+ * Refuses a `for`, an `atLeast` or a `here` naming a tick of interface `data`: its audiences and rungs, and where they
+ * are read, come with it, on every version (`defineThing`, `Kind.evolve`).
  */
 function checkOwnTickData(
 	name: string,
 	data: InterfaceData,
-	{ for: forOf, atLeast }: { readonly for?: object; readonly atLeast?: object },
+	{ for: forOf, atLeast, here }: { readonly for?: object; readonly atLeast?: object; readonly here?: object },
 ): void {
+	for (const tick of Object.keys(here ?? {})) {
+		if (Object.hasOwn(data.ticks, tick)) {
+			throw new Error(`${name}.here: "${tick}" is its interface's tick: where its rung is read comes with it`);
+		}
+	}
 	for (const tick of Object.keys(forOf ?? {})) {
 		if (Object.hasOwn(data.ticks, tick)) {
 			throw new Error(`${name}.for: "${tick}" is its interface's tick: whom it is for comes with it`);
@@ -708,10 +705,10 @@ function checkPlain(
  * The kind of `contract` with `data` and its rung table, checked against the declaration policy; how its next version
  * is made.
  */
-export function kindOf<C extends Contract, I, F = undefined, W extends ViewIds = ViewIds>(
+export function kindOf<C extends Contract, I, F = undefined>(
 	contract: C,
 	data: Omit<KindInfo, "table">,
-): ThingKind<C, I, F, W> {
+): ThingKind<C, I, F> {
 	checkKind(data);
 	const info: KindInfo = { ...data, table: rungTableOf(tableTicksOf(data), data.name) };
 	return {
@@ -721,7 +718,7 @@ export function kindOf<C extends Contract, I, F = undefined, W extends ViewIds =
 		info,
 		// One implementation for both overloads: the types of each are checked at its call.
 		evolve: ((edit: (editor: object) => object, data: KindData & { readonly implements?: ThingInterface } = {}) =>
-			kindOf(...nextVersion(contract, info, edit, data))) as ThingKind<C, I, F, W>["evolve"],
+			kindOf(...nextVersion(contract, info, edit, data))) as ThingKind<C, I, F>["evolve"],
 	};
 }
 
@@ -778,6 +775,7 @@ function nextVersion(
 	const images = tickMapping(next, contract.version);
 	const carriedFor = carried(info.for, images);
 	const carriedReach = carried(info.atLeast, images);
+	const carriedHere = carried(info.here, images);
 	return [
 		next,
 		{
@@ -790,6 +788,13 @@ function nextVersion(
 				...(face === undefined
 					? {}
 					: Object.fromEntries(Object.entries(face.data.ticks).map(([t, d]) => [t, d.for]))),
+			}),
+			here: hereOfTicks(ticksOf(next), {
+				...carriedHere,
+				...rest.here,
+				...(face === undefined
+					? {}
+					: Object.fromEntries(Object.entries(face.data.ticks).map(([t, d]) => [t, d.here]))),
 			}),
 			atLeast: reachOfTicks(ticksOf(next), {
 				...carriedReach,
@@ -889,6 +894,14 @@ function forOf(
 	return Object.fromEntries(Object.entries(ticks).map(([tick, { for: of }]) => [tick, of ?? known[tick] ?? "all"]));
 }
 
+/** Each tick of `ticks` with its `here` in `known`, else `false` (a tick a next version adds without `here`). */
+function hereOfTicks(
+	ticks: readonly TickInfo[],
+	known: { readonly [tick: string]: boolean | undefined },
+): Readonly<Record<string, boolean>> {
+	return Object.fromEntries(ticks.map(({ name }) => [name, known[name] ?? false]));
+}
+
 /** Each tick of `ticks` with its reach in `known`, else Admin's (a tick a next version adds without `atLeast`). */
 function reachOfTicks(
 	ticks: readonly TickInfo[],
@@ -920,13 +933,15 @@ export function checkKind(info: Omit<KindInfo, "table">): void {
 	checkTicks(info.name, ticksOf(info.contract), (tick) => tickFor(info, tick));
 }
 
-/** Kind `info`'s ticks as its rung table is built from: each with its `for`, reach and the ticks it gives. */
+/** Kind `info`'s ticks as its rung table is built from: each with its `for`, reach, `here` and what it gives. */
 export function tableTicksOf(info: Omit<KindInfo, "table">): TableTick[] {
-	// Each of the contract's ticks has its `for` and reach (`forOf`, `atLeast` in `defineThing` and `Kind.evolve`).
+	// Each of the contract's ticks has its `for`, reach and `here` (`forOf`, `atLeast`, `hereOf` in `defineThing` and
+	// `Kind.evolve`).
 	return ticksOf(info.contract).map(({ name, gives }) => ({
 		name,
 		for: info.for[name]!,
 		atLeast: info.atLeast[name]!,
+		here: info.here[name]!,
 		gives,
 	}));
 }

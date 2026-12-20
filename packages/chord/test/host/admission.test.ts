@@ -70,6 +70,7 @@ import {
 	linked,
 	memoryStore,
 	metered,
+	patchMethod,
 	rejection,
 	Server,
 	settledHeap,
@@ -92,11 +93,15 @@ const attempts = instancesOf(Attempt, "activate");
 
 /** The label of every object whose first (or retried) attempt started while this file runs: one per new object. */
 const started: string[] = [];
-const attempt = ChordObject.prototype.attempt;
-ChordObject.prototype.attempt = function (this: ChordObject) {
-	started.push(this.label);
-	return attempt.call(this);
-};
+patchMethod(
+	ChordObject.prototype,
+	"attempt",
+	(attempt) =>
+		function (this: ChordObject) {
+			started.push(this.label);
+			return attempt.call(this);
+		},
+);
 
 const Modes = defineDocument("modes", {
 	schema: obj({ modes: map(str()) }),
@@ -1294,16 +1299,17 @@ describe("the watch table (2.2)", () => {
 		await h.close(context);
 	});
 
-	it("a denial still rejects a call that committed forbidden/revoked, as over a link", async () => {
+	it("a call that committed answers with its result through a denial; the next call meets the denial", async () => {
+		// The caller's own write takes its access, as a removal of the group that gave it does.
 		const after = async (ctx: Ctx<TestPrincipal>) =>
 			(await ctx.get(Access, {})).set({ who: "server", mode: "none" }, ctx);
-		const { h } = await served({ built: [], after }, { mode: "write" });
+		const { h, errors } = await served({ built: [], after }, { mode: "write" });
 		const doc = await h.get(Doc, { id: "a" }, context);
-		expect(told(await rejection(doc.write!("x", context)))).toEqual({
-			code: "forbidden",
-			reason: "revoked",
-			message: "test.doc(a): no access",
-		});
+		expect(await doc.write!("x", context)).toBe("write:x");
+		expect(doc.state.value).toMatchObject({ kind: "failed", cause: { kind: "denied" } });
+		// Made after the denial: its plain `forbidden`, no `revoked`.
+		expect(told(await rejection(doc.write!("y", context)))).toEqual({ code: "forbidden", message: "no access" });
+		expect(errors).toEqual([]);
 		await h.close(context);
 	});
 
@@ -1983,13 +1989,14 @@ describe("over a link", () => {
 		await server.close(context);
 	});
 
-	it("a denial still rejects a call that committed forbidden/revoked over the link, as on its host", async () => {
+	it("a call that committed answers its caller over the link through a denial, as on its host", async () => {
 		const after = async (ctx: Ctx<TestPrincipal>) =>
 			(await ctx.get(Access, {})).set({ who: "owner", mode: "none" }, ctx);
 		const { server, client, set } = await overLink({ built: [], after });
 		await set("write");
 		const doc = await client.get(Doc, { id: "a" }, context);
-		expect(told(await rejection(doc.write!("x", context)))).toMatchObject({ code: "forbidden", reason: "revoked" });
+		expect(await doc.write!("x", context)).toBe("write:x");
+		await waitFor(() => expect(doc.state.value).toMatchObject({ kind: "failed", cause: { kind: "denied" } }));
 		await client.close(context);
 		await server.close(context);
 	});
@@ -2630,16 +2637,17 @@ describe("a call a readmission spared", () => {
 		await h.close(context);
 	});
 
-	it("is ended forbidden/revoked by a later denial, which seals the attempt after it", async () => {
+	it("answers through a later denial, which seals the attempt after it", async () => {
 		// The successor waits for the sealed attempt's drain, which the spared handler holds up to `closeTimeout`.
 		const { h, gate, entered, set, doc } = await sparing({ closeTimeout: 1 });
-		const answer = rejection(doc.write!("x", context));
+		const answer = doc.write!("x", context);
 		await entered.promise;
 		await set("read");
 		await waitFor(() => expect(role(doc)).toBe("reader"));
 		await set("none");
-		expect(told(await answer)).toMatchObject({ code: "forbidden", reason: "revoked" });
+		expect(doc.state.value).toMatchObject({ kind: "failed", cause: { kind: "denied" } });
 		gate.resolve();
+		expect(await answer).toBe("write:x");
 		await h.close(context);
 	});
 
@@ -2728,30 +2736,30 @@ describe("a call a readmission spared", () => {
 		await h.close(context);
 	});
 
-	it("is ended forbidden/revoked by a denial its parked successor shows", async () => {
+	it("answers through a denial its parked successor shows", async () => {
 		const { h, gate, entered, set, doc } = await sparing();
-		const answer = rejection(doc.write!("x", context));
+		const answer = doc.write!("x", context);
 		await entered.promise;
 		// No decision: sealed, the successor parks on the source; then the source denies.
 		await set("throw");
 		await waitFor(() => expect(doc.state.value).toMatchObject({ kind: "failed", cause: { kind: "waiting" } }));
 		await set("none");
-		expect(told(await answer)).toMatchObject({ code: "forbidden", reason: "revoked" });
-		expect(doc.state.value).toMatchObject({ kind: "failed", cause: { kind: "denied" } });
+		await waitFor(() => expect(doc.state.value).toMatchObject({ kind: "failed", cause: { kind: "denied" } }));
 		gate.resolve();
+		expect(await answer).toBe("write:x");
 		await h.close(context);
 	});
 
-	it("is ended forbidden/revoked by a denial its failed object follows", async () => {
+	it("answers through a denial its failed object follows", async () => {
 		const { h, gate, entered, set, doc } = await sparing({ closeTimeout: 1 }, breaksOnRead);
-		const answer = rejection(doc.write!("x", context));
+		const answer = doc.write!("x", context);
 		await entered.promise;
 		await set("read");
 		await waitFor(() => expect(doc.state.value).toMatchObject({ kind: "failed", cause: { kind: "broken" } }));
 		await set("none");
-		expect(told(await answer)).toMatchObject({ code: "forbidden", reason: "revoked" });
 		expect(doc.state.value).toMatchObject({ kind: "failed", cause: { kind: "denied" } });
 		gate.resolve();
+		expect(await answer).toBe("write:x");
 		await h.close(context);
 	});
 
@@ -2768,14 +2776,94 @@ describe("a call a readmission spared", () => {
 		await h.close(context);
 	});
 
-	it("is ended by a reload that retries its parked successor", async () => {
+	it("answers through a reload that retries its parked successor when it ends within its attempt's drain", async () => {
 		const { h, gate, entered, set, doc, access } = await sparing();
+		const answer = doc.write!("x", context);
+		await entered.promise;
+		await set("throw");
+		await waitFor(() => expect(doc.state.value).toMatchObject({ kind: "failed", cause: { kind: "waiting" } }));
+		// The reload waits for no drain: it is done while the call still runs (this parked retry's report waits for no
+		// dependency check that follows the old drain).
+		await h.reload([access, { name: "@test/doc", facet: docFacet({ built: [] }) }], context);
+		gate.resolve();
+		expect(await answer).toBe("write:x");
+		await h.close(context);
+	});
+
+	it("is retired when a readmission inside the reload's fate spares it: a routine's stop listener changes the source", async () => {
+		const gate = Promise.withResolvers<void>();
+		const entered = Promise.withResolvers<void>();
+		const watching = Promise.withResolvers<void>();
+		const SourceMode = local("test.source-mode", { version: 1, params: {}, members: { mode: str() } });
+		let switchMode = () => {};
+		const source = {
+			name: "@test/source",
+			facet: defineFacet<TestPrincipal>((facet) =>
+				facet.serve(SourceMode, (_, self) => {
+					const mode = self.writable("write");
+					switchMode = () => mode.set("read");
+					return { mode: self.derive([mode], ([value]) => value) };
+				}),
+			),
+		};
+		// Both values grant the same: only the admission's value changes.
+		const admit: Admit<typeof Doc, TestPrincipal> = (_params, _principal, self) =>
+			self.derive([self.get(SourceMode, {}).mode], ([mode]) =>
+				allow({ mode: mode === "write" ? "write" : "read", granted: ["writer"] }),
+			);
+		// Its routine's abort listener (a reload stops the routines first) moves the source, which readmits the object.
+		const declare = (self: Self<TestPrincipal>) =>
+			self.onLive(async (routine) => {
+				await new Promise<void>((resolve) => {
+					routine.abortSignal!.addEventListener(
+						"abort",
+						() => {
+							switchMode();
+							resolve();
+						},
+						{ once: true },
+					);
+					watching.resolve();
+				});
+			});
+		const after = async () => {
+			entered.resolve();
+			await gate.promise;
+		};
+		const built: string[] = [];
+		const errors: HostError[] = [];
+		const h = createHost<TestPrincipal>({
+			address: Server(),
+			principal: { kind: "server" },
+			closeTimeout: 20,
+			onError: (error) => errors.push(error),
+		});
+		const doc = { name: "@test/doc", facet: docFacet({ built: [], admit, declare, after }) };
+		await h.load([source, doc], context);
+		const held = await h.get(Doc, { id: "x" }, context);
+		await watching.promise;
+		const answer = rejection(held.write!("x", context));
+		await entered.promise;
+		await h.reload([source, { name: doc.name, facet: docFacet({ built, admit }) }], context);
+		await waitFor(() => {
+			expect(errors.map((error) => error.kind)).toContain("drain_timeout");
+			expect(held.state.value.kind).toBe("live");
+			expect(built).toContain("x:read");
+		});
+		expect(told(await answer)).toMatchObject({ code: "released" });
+		gate.resolve();
+		await h.close(context);
+	});
+
+	it("is ended by a reload that retries its parked successor once it outlasts its attempt's drain", async () => {
+		const { h, errors, gate, entered, set, doc, access } = await sparing({ closeTimeout: 100 });
 		const answer = rejection(doc.write!("x", context));
 		await entered.promise;
 		await set("throw");
 		await waitFor(() => expect(doc.state.value).toMatchObject({ kind: "failed", cause: { kind: "waiting" } }));
 		await h.reload([access, { name: "@test/doc", facet: docFacet({ built: [] }) }], context);
 		expect(told(await answer)).toMatchObject({ code: "released" });
+		expect(errors.map((error) => error.kind)).toContain("drain_timeout");
 		gate.resolve();
 		await h.close(context);
 	});
@@ -2823,8 +2911,12 @@ describe("a call a readmission spared", () => {
 	});
 
 	for (const wire of [false, true]) {
-		for (const live of [false, true]) {
-			it(`answers through its successor's failure ${live ? "after it went live" : "in its factory"}${wire ? ", over a link" : ", on its host"}`, async () => {
+		for (const then of [
+			"its successor's factory failure",
+			"its successor's live failure",
+			"a later denial",
+		] as const) {
+			it(`answers through ${then}${wire ? ", over a link" : ", on its host"}`, async () => {
 				const server = createHost<TestPrincipal>({
 					address: Server(),
 					principal: { kind: "server" },
@@ -2837,7 +2929,8 @@ describe("a call a readmission spared", () => {
 				const selves: Self<TestPrincipal>[] = [];
 				const declare = (self: Self<TestPrincipal>, mode: string) => {
 					selves.push(self);
-					if (!live && mode === "read") throw new Error("the new factory broke");
+					if (then === "its successor's factory failure" && mode === "read")
+						throw new Error("the new factory broke");
 				};
 				const after = async () => {
 					entered.resolve();
@@ -2861,11 +2954,13 @@ describe("a call a readmission spared", () => {
 				const answer = doc.write!("x", context);
 				await entered.promise;
 				await set("read");
-				if (live) {
-					await waitFor(() => expect(role(doc)).toBe("reader"));
+				if (then !== "its successor's factory failure") await waitFor(() => expect(role(doc)).toBe("reader"));
+				if (then === "its successor's live failure") {
 					failLive(objects, selves[1]!, new ChordError({ code: "unavailable", message: "the successor stopped" }));
 				}
-				await waitFor(() => expect(doc.state.value).toMatchObject({ kind: "failed", cause: { kind: "broken" } }));
+				if (then === "a later denial") await set("none");
+				const cause = then === "a later denial" ? "denied" : "broken";
+				await waitFor(() => expect(doc.state.value).toMatchObject({ kind: "failed", cause: { kind: cause } }));
 				gate.resolve();
 				expect(await answer).toBe("write:x");
 				await client.close(context);

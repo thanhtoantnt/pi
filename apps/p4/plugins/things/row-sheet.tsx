@@ -1,29 +1,32 @@
-// The small sheets (target §20, "Workspace Settings": one rule for every row; one frame for menus, row sheets and
-// confirms): on a phone a bottom sheet sized to its content under a drag handle (Back, a tap outside or a swipe down
-// closes it), on a wide viewport a small modal of the same content. Each opens when it mounts and is its own history
-// entry (`useDialog`), so `{open && <RowSheet onClose={() => setOpen(false)} ...>}` is Back-correct; a sheet opened
-// from inside one (a confirm, Move…) stacks on it.
-// - `RowSheet`: a row's sheet. Tapping a row of a Settings face (a thing, a party of Share, an open invite link) opens
-//   it, every action for that row in one place, its removal last in the danger colour with a muted line saying what it
-//   does. The head: the row's icon in a soft square, its name and one line (what it is and where); with `onRename`,
-//   the name renamed in place when its rows call `rename()` (Enter or leaving it saves, Escape cancels, a refusal
-//   under it). Rename-only (`rename: "only"`, a desktop menu's Rename): it opens with the name a focused field and
-//   closes once the edit is saved or cancelled.
-// - `ConfirmSheet`: a question before an act: its title, what happens, optional rows (a `CheckRow`), Cancel at the
-//   start and the act at the end (the danger colour when it takes something away), a refusal above them.
+// The small sheets (target §20, "Workspace Settings"): `RowSheet` and `ConfirmSheet`, one frame for menus, row sheets
+// and confirms.
+// Each opens when it mounts and is its own history entry (`useDialog`), so `{open && <RowSheet ...>}` is Back-correct;
+// a sheet opened from inside one (a confirm, Move…) stacks on it.
+//
+// While a `ConfirmSheet`'s act is out only its outcome closes it. Back can't wait (the history moved): the sheet ends
+// and the act's context is aborted, so code after the call (a navigation) checks `ctx.abortSignal` and does nothing
+// off-screen. The sheet gone with its owner (the act removed the thing its owner showed) aborts nothing.
 
 import { Button, Drawer, IconButton, Modal } from "@earendil-works/elanor-react";
-import { thingsMessages as messages, NAME_MAX } from "@earendil-works/p4/v1";
+import { thingsMessages as messages, NAME_MAX, withAbortSignal } from "@earendil-works/p4/v1";
+import { CloseIcon, useAction, useMessages, useNarrowViewport } from "@earendil-works/p4/v1/web";
 import {
-	CloseIcon,
+	CommandScopeProvider,
 	type ConfirmSheetProps,
 	type RowSheetProps,
-	useAction,
 	useDialog,
-	useMessages,
-	useNarrowViewport,
-} from "@earendil-works/p4/v1/web";
-import { type ComponentType, type KeyboardEvent, type ReactNode, type RefObject, useRef, useState } from "react";
+	useOverlayCommandScope,
+} from "@earendil-works/p4/v1/web/kit";
+import {
+	type ComponentProps,
+	type ComponentType,
+	type KeyboardEvent,
+	type ReactNode,
+	type RefObject,
+	useLayoutEffect,
+	useRef,
+	useState,
+} from "react";
 import { ErrorLine } from "./error-line.tsx";
 import { page } from "./page-messages.ts";
 import styles from "./row-sheet.module.css";
@@ -43,6 +46,7 @@ export function SmallSheet({
 	data,
 	kind,
 	focus,
+	busy = false,
 	children,
 }: {
 	readonly onClose: () => void;
@@ -51,44 +55,89 @@ export function SmallSheet({
 	readonly focus?: RefObject<HTMLInputElement | null>;
 	/** A row's sheet or a question: the modal's width on a wide viewport. */
 	readonly kind: "row" | "confirm";
+	/** An act is out: a tap outside, Escape and a swipe don't close it (Back still does). */
+	readonly busy?: boolean;
+	readonly children: (close: () => void, Title: FrameTitle, narrow: boolean) => ReactNode;
+}) {
+	const { sheet, open } = useDialog(onClose);
+	if (!open) return null;
+	return (
+		<OpenSheet busy={busy} close={() => sheet.close()} data={data} focus={focus} kind={kind}>
+			{children}
+		</OpenSheet>
+	);
+}
+
+/** An open small sheet, a modal command scope on its popup (target §21, "Commands and keys"). */
+function OpenSheet({
+	close,
+	data,
+	kind,
+	focus,
+	busy,
+	children,
+}: {
+	readonly close: () => void;
+	readonly data: Data | undefined;
+	readonly focus: RefObject<HTMLInputElement | null> | undefined;
+	readonly kind: "row" | "confirm";
+	readonly busy: boolean;
 	readonly children: (close: () => void, Title: FrameTitle, narrow: boolean) => ReactNode;
 }) {
 	const narrow = useNarrowViewport();
-	const { sheet, open } = useDialog(onClose);
-	if (!open) return null;
-	const close = () => sheet.close();
+	const scope = useOverlayCommandScope();
 	const dismissed = (opened: boolean) => {
-		if (!opened) close();
+		if (!opened && !busy) close();
 	};
 	if (narrow)
 		return (
-			<Drawer.Root onOpenChange={dismissed} open>
-				<Drawer.Portal>
-					<Drawer.Backdrop />
-					<Drawer.Viewport>
-						<Drawer.Popup className={styles.sheet} initialFocus={focus} {...data}>
-							<span aria-hidden className={styles.handle} />
-							{children(close, Drawer.Title, true)}
-						</Drawer.Popup>
-					</Drawer.Viewport>
-				</Drawer.Portal>
-			</Drawer.Root>
+			<BottomDrawer onOpenChange={dismissed} initialFocus={focus} ref={scope.ref} {...data}>
+				<CommandScopeProvider scope={scope}>{children(close, Drawer.Title, true)}</CommandScopeProvider>
+			</BottomDrawer>
 		);
 	return (
 		<Modal.Root onOpenChange={dismissed} open>
 			<Modal.Portal>
-				<Modal.Backdrop />
+				<Modal.Backdrop variant="blur" />
 				<Modal.Viewport>
 					<Modal.Popup
 						className={kind === "row" ? styles.modal : styles.confirmModal}
 						initialFocus={focus}
+						ref={scope.ref}
 						{...data}
 					>
-						{children(close, Modal.Title, false)}
+						<CommandScopeProvider scope={scope}>{children(close, Modal.Title, false)}</CommandScopeProvider>
 					</Modal.Popup>
 				</Modal.Viewport>
 			</Modal.Portal>
 		</Modal.Root>
+	);
+}
+
+/** A row menu or request supplies its own header and owns its sheet's history entry. */
+export function BottomDrawer({
+	onOpenChange,
+	children,
+	...popup
+}: Pick<ComponentProps<typeof Drawer.Popup>, "ref" | "initialFocus"> &
+	Data & {
+		readonly onOpenChange: (open: boolean) => void;
+		readonly children: ReactNode;
+	}) {
+	return (
+		<Drawer.Root onOpenChange={onOpenChange} open>
+			<Drawer.VirtualKeyboardProvider>
+				<Drawer.Portal>
+					<Drawer.Backdrop />
+					<Drawer.Viewport className={styles.viewport}>
+						<Drawer.Popup className={styles.sheet} {...popup}>
+							<span aria-hidden className={styles.handle} data-things-drawer-handle="" />
+							{children}
+						</Drawer.Popup>
+					</Drawer.Viewport>
+				</Drawer.Portal>
+			</Drawer.VirtualKeyboardProvider>
+		</Drawer.Root>
 	);
 }
 
@@ -139,9 +188,13 @@ export function RowSheetView({ Icon, title, line, onClose, children, note, onRen
 										maxLength={NAME_MAX}
 										onBlur={save}
 										onChange={(event) => setEditing(event.currentTarget.value)}
-										onKeyDown={(event: KeyboardEvent) => {
-											if (event.key === "Enter") save();
-											if (event.key === "Escape") ended();
+										onKeyDown={(event: KeyboardEvent<HTMLInputElement>) => {
+											// Blur is the single save path: disabling a focused field can itself blur it.
+											if (event.key === "Enter") event.currentTarget.blur();
+											if (event.key !== "Escape") return;
+											// The field takes Escape (see `TitleInPlace`): it ends the edit, never also a dialog under it.
+											event.stopPropagation();
+											ended();
 										}}
 										value={editing}
 									/>
@@ -149,7 +202,13 @@ export function RowSheetView({ Icon, title, line, onClose, children, note, onRen
 								<span className={styles.line}>{line}</span>
 							</div>
 							{narrow ? null : (
-								<IconButton aria-label={t("close")} data-sheet-close="" hierarchy="tertiary" onClick={close}>
+								<IconButton
+									aria-label={t("close")}
+									data-sheet-close=""
+									density="default"
+									hierarchy="tertiary"
+									onClick={close}
+								>
 									<CloseIcon />
 								</IconButton>
 							)}
@@ -177,8 +236,33 @@ export function ConfirmSheet({
 }: ConfirmSheetProps) {
 	const { t } = useMessages(page);
 	const action = useAction();
+	// The act's own abort: the sheet ended under it while still shown (Back), so nothing after its call acts off-screen.
+	// The sheet gone with its owner (the act removed what the owner shows) is no Back: the act goes on to its end (a
+	// Delete's move to the place's Settings).
+	const running = useRef<AbortController | undefined>(undefined);
+	const gone = useRef(false);
+	// A layout effect's cleanup runs before the sheet's release at the unmount, which ends the sheet; mounted again (an
+	// unmount replayed), the sheet is not gone.
+	useLayoutEffect(() => {
+		gone.current = false;
+		return () => {
+			gone.current = true;
+		};
+	}, []);
+	const ended = () => {
+		if (!gone.current) running.current?.abort();
+		onClose();
+	};
+	const go = (close: () => void) => {
+		const abort = new AbortController();
+		running.current = abort;
+		action.run(async (ctx) => {
+			await onConfirm(withAbortSignal(abort.signal, ctx));
+			close();
+		});
+	};
 	return (
-		<SmallSheet data={{ "data-things-confirm": "", ...data }} kind="confirm" onClose={onClose}>
+		<SmallSheet busy={action.pending} data={{ "data-things-confirm": "", ...data }} kind="confirm" onClose={ended}>
 			{(close, Title) => (
 				<div className={styles.confirm}>
 					<Title className={styles.title}>{title}</Title>
@@ -186,18 +270,13 @@ export function ConfirmSheet({
 					{children}
 					<ErrorLine text={action.error} />
 					<div className={styles.buttons}>
-						<Button data-things-confirm-cancel="" hierarchy="secondary" onClick={close}>
+						<Button data-things-confirm-cancel="" disabled={action.pending} hierarchy="secondary" onClick={close}>
 							{t("cancel")}
 						</Button>
 						<Button
 							data-things-confirm-go=""
 							disabled={action.pending}
-							onClick={() =>
-								action.run(async (ctx) => {
-									await onConfirm(ctx);
-									close();
-								})
-							}
+							onClick={() => go(close)}
 							semantic={danger ? "negative" : undefined}
 						>
 							{act}

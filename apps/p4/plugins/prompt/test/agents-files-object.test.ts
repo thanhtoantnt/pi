@@ -2,21 +2,24 @@
 // case's own its working folder and the server's machine's home in it too. Pins: the files an agent there gets, in
 // prompt order, each with its switch and its full path; a folder's first name only, `CLAUDE.md` where no
 // `AGENTS.md` is; an empty file left out; a file created, emptied or removed changes the list without anyone asking
-// again; the machine's home when no folder is given; a person the machine isn't given to is denied, also when Use is
-// withdrawn while they hold it.
+// again; the machine's home when no folder is given; a person let in on nothing of the machine is denied; a person
+// with Read alone sees nothing where the place has no folders, also when Use is taken back to Read on the same hold;
+// a session's participant sees only the files inside the session's folders (never a parent folder's or the global
+// one).
 
 import assert from "node:assert/strict";
 import { mkdir, mkdtemp, realpath, rm, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, sep } from "node:path";
 import { afterEach, beforeEach, describe, it } from "node:test";
 import {
 	BACKGROUND_CONTEXT as context,
+	editor,
 	type FolderPath,
+	followMembers,
 	type Host,
 	type KindName,
 	type P4Principal,
-	participant,
 	type Reference,
 	until,
 	viewer,
@@ -25,6 +28,7 @@ import {
 import { Project } from "@earendil-works/p4/v1/coding";
 import { type MachineId, ThisDevice } from "@earendil-works/p4/v1/environments";
 import { OneThing } from "@earendil-works/p4/v1/server";
+import { SessionWorkspace } from "@earendil-works/p4/v1/sessions";
 import {
 	owner,
 	type PagePerson,
@@ -35,7 +39,8 @@ import {
 	within,
 } from "@earendil-works/p4/v1/testing";
 import { BY } from "../../../test/things/kind-server.ts";
-import { type AgentsFilesFound, AgentsFilesList } from "../agents-files-list.ts";
+import { eventually } from "../../../test/until.ts";
+import { AgentsFilesList, type FileRow } from "../agents-files-list.ts";
 import { HOME_FOLDER } from "../listed-location.ts";
 
 /** One case's world: the server, the project, This device, the owner and the folders. */
@@ -62,8 +67,8 @@ beforeEach(async () => {
 	home = process.env.HOME;
 	// The server's machine's global file is found through Node's home folder, which reads `HOME`.
 	process.env.HOME = join(folder, "home");
-	await mkdir(join(folder, "home/.pi/p4"), { recursive: true });
-	await writeFile(join(folder, "home/.pi/p4/AGENTS.md"), "Answer briefly.");
+	await mkdir(join(folder, "home/.config/pi"), { recursive: true });
+	await writeFile(join(folder, "home/.config/pi/AGENTS.md"), "Answer briefly.");
 	const work = join(folder, "work");
 	await mkdir(work);
 	await writeFile(join(work, "AGENTS.md"), "Use npm.");
@@ -105,27 +110,42 @@ function held(
 /** Waits until the list is found and `done` takes its files; those files. */
 async function listed(ref: Reference<typeof AgentsFilesList>, done: (files: Listed) => boolean, what: string) {
 	await until(ref.state, (state) => state.kind === "live", within("the list live", context));
-	const found = (await until(
-		ref.files,
-		(value) => value.kind === "found" && done(filesOf(value)),
-		within(what, context),
-	)) as Extract<AgentsFilesFound, { kind: "found" }>;
-	return filesOf(found);
+	followMembers(ref, ["files"]);
+	return eventually(() => {
+		const files = ref.status.value === "found" ? filesOf(ref.files.value.rows) : undefined;
+		if (files === undefined || !done(files)) throw new Error(`not yet: ${what}`);
+		return files;
+	});
 }
 
-/** A found list's files as `[path, switch]`. */
-function filesOf(found: Extract<AgentsFilesFound, { kind: "found" }>): Listed {
-	return found.files.map((file) => [file.path, file.source] as const);
+/**
+ * A found list's files in the case's folder as `[path, switch]`. The walk from `/` also finds a file in a folder above
+ * it, outside the case (`~/AGENTS.md` when the temporary folder is under the home).
+ */
+function filesOf(files: readonly FileRow[]): Listed {
+	return files
+		.filter((file) => file.path.startsWith(`${w!.folder}${sep}`))
+		.map((file) => [file.path, file.source] as const);
 }
 
 /** The server's global file's full path. */
 function global(): string {
-	return join(w!.folder, "home/.pi/p4/AGENTS.md");
+	return join(w!.folder, "home/.config/pi/AGENTS.md");
 }
 
 /** Whether `files` lists `path`. */
 function has(files: Listed, path: string): boolean {
 	return files.some(([listed]) => listed === path);
+}
+
+/** Waits until `ref` is live, its look failed and its files none: what a person with Read alone sees outside. */
+async function nothingFor(ref: Reference<typeof AgentsFilesList>, what: string): Promise<void> {
+	await until(ref.state, (state) => state.kind === "live", within(`${what} live`, context));
+	followMembers(ref, ["files"]);
+	await eventually(
+		() => (ref.status.value === "failed" ? ref.files.value.rows.length : undefined),
+		(rows) => rows === 0,
+	);
 }
 
 describe("the AGENTS.md files a location gives", () => {
@@ -194,16 +214,22 @@ describe("the AGENTS.md files a location gives", () => {
 });
 
 describe("who may see the AGENTS.md files a location gives", () => {
-	it("denies a person the machine isn't given to", async () => {
-		// A Viewer of the project: This device's Use is a Participant's.
-		const leo = await person(w!.t, { name: "Leo", in: [w!.project], role: viewer }, context);
-		const ref = held(undefined, await w!.t.client(leo, context));
-		const state = await until(ref.state, (value) => value.kind === "failed", within("Leo denied", context));
+	it("denies a person let in on nothing of the machine", async () => {
+		const mia = await person(w!.t, { name: "Mia" }, context);
+		const ref = held(undefined, await w!.t.client(mia, context));
+		const state = await until(ref.state, (value) => value.kind === "failed", within("Mia denied", context));
 		assert.ok(state.kind === "failed" && state.cause.kind === "denied", "denied");
 	});
 
-	it("denies a person on the same hold once the machine is taken from them", async () => {
-		const leo = await person(w!.t, { name: "Leo", in: [w!.project], role: participant }, context);
+	it("shows a person with Read alone nothing where the place has no folders", async () => {
+		// A Viewer of the project: Read alone on This device, and a project has no folders of its own.
+		const leo = await person(w!.t, { name: "Leo", in: [w!.project], role: viewer }, context);
+		const ref = held(undefined, await w!.t.client(leo, context));
+		await nothingFor(ref, "Leo's list");
+	});
+
+	it("takes the files from a person on the same hold once Use is taken back to Read", async () => {
+		const leo = await person(w!.t, { name: "Leo", in: [w!.project], role: editor }, context);
 		const ref = held(undefined, await w!.t.client(leo, context));
 		await listed(ref, (list) => list.length > 0, "Leo's first look");
 		await w!.t.host.root(async (ctx) => {
@@ -213,7 +239,30 @@ describe("who may see the AGENTS.md files a location gives", () => {
 				ctx,
 			);
 		}, context);
-		const state = await until(ref.state, (value) => value.kind === "failed", within("Leo denied", context));
-		assert.ok(state.kind === "failed" && state.cause.kind === "denied", "denied");
+		await nothingFor(ref, "Leo's list with Read alone");
+	});
+
+	it("shows a session's participant only the files inside the session's folders", async () => {
+		await mkdir(join(w!.work, "app"));
+		await writeFile(join(w!.work, "app/AGENTS.md"), "Test first.");
+		const app = join(w!.work, "app");
+		const session = await w!.t.host.root(async (ctx) => {
+			const store = await thingsStore(w!.t.host, ctx);
+			const input = { location: { kind: "folder", location: { machine: w!.machine, folder: app } } };
+			return store.makeWorkspace(
+				{ kind: SessionWorkspace.name, workspace: w!.project, name: "Fix", input, by: BY },
+				ctx,
+			);
+		}, context);
+		const ben = await person(w!.t, { name: "Ben", in: [session], role: "participant" }, context);
+		const client = await w!.t.client(ben, context);
+		const ref = client.hold(
+			AgentsFilesList,
+			{ workspace: session, machine: w!.machine, folder: app as FolderPath },
+			context,
+		);
+		const files = await listed(ref, (list) => list.length > 0, "Ben's files");
+		// The working folder's parent's AGENTS.md and the global one are outside the session's folder.
+		assert.deepEqual(files, [[join(app, "AGENTS.md"), "workingFolder"]]);
 	});
 });

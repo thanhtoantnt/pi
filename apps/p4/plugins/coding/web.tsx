@@ -1,13 +1,8 @@
-// The coding plugin's web facet (target §5, §20): the project kind's look (its make step `ProjectMake`, its view
-// `ProjectView`); the coding app, a global app (`appView` with no root; Pi opens with it from the plugin's starter
-// pass), its piece `codingRoute` with its Settings piece (a Settings face opened in the app shows in its main area);
-// the app's own registries (`CodingRailSections`, `CodingRailRows`, `CodingRailActions`), composed (`registries.ts`),
-// with the plugin's own contributions: Places in the rail (no title), the session rows' look; the default views of the
-// rail as its two component tokens' implementations; what "+ New" recommends; a new session's start elsewhere (the
-// app's start screen at the place, `MakeElsewhere`); its texts.
+// The coding plugin's web facet (target §5, §20): the project kind's look and the coding app, a global app, with its
+// rail's own sections (Search, Inbox, Pinned, Places). Pi opens with the app from the plugin's starter pass.
 
 import { defineFacet, Pi, Translations } from "@earendil-works/p4/v1";
-import { NotesKind } from "@earendil-works/p4/v1/notes";
+import { DocumentKind } from "@earendil-works/p4/v1/markdown-documents";
 import { SessionWorkspace } from "@earendil-works/p4/v1/sessions";
 import {
 	appView,
@@ -18,62 +13,117 @@ import {
 	homePath,
 	MakeElsewhere,
 	navigate,
-	pluginTitle,
+	pageHold,
 	Recommended,
+	useLinks,
 	workspacePage,
 } from "@earendil-works/p4/v1/web";
+import { TranscriptEntryLink, type TranscriptEntryLinkProps } from "@earendil-works/p4/v1/web/transcript";
 import { codingRoute, SETTINGS } from "./app-route.ts";
 import { CodingAppView } from "./coding-app.tsx";
+import { CodingCommandsHold, codingCommands } from "./commands.tsx";
 import { CodingApp, Project, ProjectView } from "./contract.ts";
-import { CodingRailActions, CodingRailRows, CodingRailSections, RailRowView, RailView } from "./contract.web.ts";
+import {
+	CodingRailActions,
+	CodingRailRows,
+	CodingRailSections,
+	CodingScreenTitle,
+	RailFootView,
+	RailRowView,
+	RailView,
+	SessionFrame,
+	SessionHere,
+	SessionStripView,
+	StartComposer,
+} from "./contract.web.ts";
 import { messages } from "./messages.ts";
+import { paneCommands } from "./pane-commands.tsx";
 import { codingPlugin } from "./plugin.ts";
 import { ProjectMake } from "./project-make.tsx";
 import { ProjectScreen } from "./project-screen.tsx";
+import { RailFootViewImpl } from "./rail-foot-view.tsx";
+import { InboxSection, inboxCommand } from "./rail-inbox.tsx";
+import { railKeys } from "./rail-keys.ts";
+import { PinnedSection } from "./rail-pinned.tsx";
 import { RailRowViewImpl } from "./rail-row-view.tsx";
+import { SearchSection } from "./rail-search.tsx";
 import { PlacesSection } from "./rail-sections.tsx";
 import { RailViewImpl } from "./rail-view.tsx";
 import { composeActions, composeRows, composeSections } from "./registries.ts";
-import { SessionMarkIcon, SessionTime } from "./session-rows.tsx";
+import { CodingScreenTitleImpl } from "./screen-title.tsx";
+import { PlacedSessionFrame } from "./session-frame.tsx";
+import { SessionHere as SessionHereImpl } from "./session-here.tsx";
+import { preholdSession, SessionRowMark, SessionTime } from "./session-rows.tsx";
+import { SessionStripViewImpl } from "./session-strip-view.tsx";
+import { StartComposerImpl } from "./start-composer.tsx";
 
 export default defineFacet((host, self) => {
 	host.serve(CodingRailSections, { compose: composeSections });
 	host.serve(CodingRailRows, { compose: composeRows });
 	host.serve(CodingRailActions, { compose: composeActions });
-	pluginTitle(self, { plugin: codingPlugin.name, title: messages.message("plugin"), Icon: CodeIcon });
 	workspacePage(self, Project, {
 		title: messages.message("project"),
-		Icon: FolderIcon,
-		Make: ProjectMake,
-		views: [{ view: ProjectView, title: messages.message("projectView"), View: ProjectScreen }],
+		icon: FolderIcon,
+		make: { component: ProjectMake },
+		views: [{ id: ProjectView, title: messages.message("projectView"), component: ProjectScreen }],
 	});
 	appView(self, {
-		app: CodingApp,
+		id: CodingApp,
 		title: messages.message("app"),
-		Icon: CodeIcon,
-		View: CodingAppView,
+		icon: CodeIcon,
+		component: CodingAppView,
 		route: codingRoute,
-		// A Settings face opened in the app, or a `/settings` address the app draws, shows in its main area.
-		settings: SETTINGS,
-		// The page's top bar and the account its own at both widths: the rail's head on a desktop (the switcher and the
-		// chrome's menu), its headers and drawer on a phone; the person at the rail's foot.
-		frame: "own",
+		// A Settings face opened in the app (a link or a move to a target's Settings from it) shows in its main area.
+		settingsPiece: SETTINGS,
+		// A session's tabs can use the space beside the chrome's items where the bar allows it.
+		extendIntoTitleBar: true,
 	});
-	self.contribute(CodingRailSections, [{ id: codingPlugin.id("places"), order: 50, Section: PlacesSection }]);
-	self.contribute(CodingRailRows, [{ kind: SessionWorkspace.name, Icon: SessionMarkIcon, Line: SessionTime }]);
-	self.contribute(Components, [componentOf(RailView, RailViewImpl), componentOf(RailRowView, RailRowViewImpl)]);
+	self.contribute(CodingRailSections, [
+		{ slot: "header", part: codingPlugin.id("search"), order: 2, component: SearchSection },
+		{ slot: "header", part: codingPlugin.id("inbox"), order: 4, component: InboxSection },
+		{ slot: "body", part: codingPlugin.id("pinned-section"), order: 10, component: PinnedSection },
+		{ slot: "body", part: codingPlugin.id("places"), order: 50, component: PlacesSection },
+	]);
+	self.contribute(CodingRailRows, [
+		{ kind: SessionWorkspace.name, mark: SessionRowMark, line: SessionTime, prehold: preholdSession },
+	]);
+	self.contribute(Components, [
+		componentOf(RailView, RailViewImpl),
+		componentOf(RailRowView, RailRowViewImpl),
+		componentOf(RailFootView, RailFootViewImpl),
+		componentOf(StartComposer, StartComposerImpl),
+		componentOf(SessionFrame, PlacedSessionFrame),
+		componentOf(TranscriptEntryLink, CodingTranscriptEntryLink),
+		componentOf(SessionHere, SessionHereImpl),
+		componentOf(SessionStripView, SessionStripViewImpl),
+		componentOf(CodingScreenTitle, CodingScreenTitleImpl),
+	]);
 	// In the coding app, Pi puts sessions and projects first; a project, drawn by any app or its own view, puts sessions
-	// first (instructions join when the prompt plugin recommends them).
+	// first (instructions join when the prompt plugin recommends them); a session, whose configuration kinds are folded,
+	// documents.
 	self.contribute(Recommended, [
 		{ place: Pi, app: CodingApp, kinds: [SessionWorkspace, Project] },
-		{ place: Project, kinds: [SessionWorkspace, NotesKind] },
+		{ place: Project, kinds: [SessionWorkspace, DocumentKind] },
+		{ place: SessionWorkspace, kinds: [DocumentKind] },
 	]);
 	// A new session, wherever the page offers one, starts on the app's start screen at its place.
 	self.contribute(MakeElsewhere, [
 		{
 			kind: SessionWorkspace.name,
-			open: (place) => navigate(homePath(["~new", place], { kind: "app", app: CodingApp })),
+			open: (place) => navigate(homePath(["~new", place], CodingApp)),
 		},
 	]);
+	codingCommands(self);
+	paneCommands(self);
+	inboxCommand(self);
+	railKeys(self);
+	pageHold(self, CodingCommandsHold);
 	self.contribute(Translations, messages.translations);
 });
+
+/** Reveal an exact entry in its session, including a subagent's conversation in its own tab. */
+function CodingTranscriptEntryLink({ session, conversation, entry, children }: TranscriptEntryLinkProps) {
+	const links = useLinks();
+	const piece = codingRoute.format({ kind: "message", conversation, entry });
+	return children(links.href({ kind: "workspace", workspace: session }, { kind: "app", app: CodingApp, piece }));
+}

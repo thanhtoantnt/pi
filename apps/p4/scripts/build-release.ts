@@ -3,14 +3,16 @@
 // base code bundled, one bundle per process (`main.js`, the command and the server; `worker.js`, a session worker, its
 // image processor on its own thread; `codemode-worker.js`, a code-mode script's worker thread; `supervisor.js`; the
 // base, Chord and `ws` inlined where used, so no process loads TypeScript, and a worker or the supervisor none of the
-// server's code), the launcher `p4.js`, and the API modules compiled one by one with their declarations (`api/v1/`,
-// and what they import of the base), which import Chord from the package's dependency: what a plugin's type check and
-// editor resolve. The page's entry (`src/web/page.js`) is compiled with them, so an install's page imports the same
-// compiled modules `/v1/web` does: one copy of each in the page. `package.json` names the rest that ships (`files`).
+// server's code), the launcher `pi-roam.js`, and the API modules compiled one by one with their declarations
+// (`api/v1/`, and what they import of the base), which import Chord from the package's dependency: what a plugin's type
+// check and editor resolve. The page's entry (`src/web/page.js`) is compiled with them, so an install's page imports
+// the same compiled modules `/v1/web` does: one copy of each in the page. `package.json` names the rest that ships
+// (`files`).
 // Run: npm run build (in apps/p4)
 
 import { execFileSync } from "node:child_process";
-import { chmod, copyFile, mkdir, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import type { Dirent } from "node:fs";
+import { chmod, copyFile, mkdir, readdir, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { isBuiltin } from "node:module";
 import { dirname, join, relative, sep } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -76,13 +78,14 @@ export async function buildRelease(dist: string = join(P4, "dist")): Promise<Bui
 	checkLean(worker, "worker.js");
 	checkLean(codemode, "codemode-worker.js");
 	checkLean(supervisor, "supervisor.js");
-	await writeFile(join(dist, "p4.js"), LAUNCHER);
-	await chmod(join(dist, "p4.js"), 0o755);
+	await writeFile(join(dist, "pi-roam.js"), LAUNCHER);
+	await chmod(join(dist, "pi-roam.js"), 0o755);
 	// The API modules and the page's entry, compiled against the workspace's sources: their declarations name Chord's
 	// types through the package (`import("@earendil-works/chord")`), as an install resolves them.
 	const tsc = join(REPOSITORY, "node_modules", "typescript", "bin", "tsc");
 	execFileSync(process.execPath, [tsc, "-p", join(P4, "tsconfig.build.json"), "--outDir", dist], { stdio: "inherit" });
 	await copyImportedStyles(dist);
+	await checkCompiledImports(dist);
 	const files = await readdir(dist, { recursive: true, withFileTypes: true });
 	return {
 		dist,
@@ -92,6 +95,51 @@ export async function buildRelease(dist: string = join(P4, "dist")): Promise<Bui
 			.sort(),
 		bytes: Object.values(outputs).reduce((sum, output) => sum + output.bytes, LAUNCHER.length),
 	};
+}
+
+/** A compiled module's relative import, re-export or dynamic import (`from "./x.js"`, `import("../y.js")`). */
+const RELATIVE_IMPORT = /(?:from|import)\s*\(?\s*"(\.{1,2}\/[^"]+)"/g;
+
+/**
+ * Fails unless every relative import of a compiled module (the API's, the page's entry's, the contracts': not the
+ * bundles) names a file in `dist`, naming those that do not. TypeScript emits no file it reached only through
+ * node_modules; a module of the package importing one would fail where an install loads it (the page's build in a
+ * release answered 503: p4-mac's nightly 48894461203). tsconfig.build.json's `paths` keep p4's own API out of
+ * node_modules; this says so at the build if anything else does.
+ */
+export async function checkCompiledImports(dist: string): Promise<void> {
+	const missing: string[] = [];
+	for (const entry of await compiledModules(dist)) {
+		const file = join(entry.parentPath, entry.name);
+		for (const [, path] of (await readFile(file, "utf8")).matchAll(RELATIVE_IMPORT)) {
+			if (!(await exists(join(entry.parentPath, path!)))) missing.push(`${relative(dist, file)} imports ${path}`);
+		}
+	}
+	if (missing.length > 0) {
+		throw new Error(
+			`build-release: compiled modules import files dist lacks:\n  ${missing.slice(0, 20).join("\n  ")}`,
+		);
+	}
+}
+
+/** The compiled modules in `dist`: its `.js` files but the bundles at its top and their chunks. */
+async function compiledModules(dist: string): Promise<Dirent[]> {
+	return (await readdir(dist, { recursive: true, withFileTypes: true })).filter(
+		(entry) =>
+			entry.isFile() &&
+			entry.name.endsWith(".js") &&
+			relative(dist, entry.parentPath).split(sep)[0] !== "chunks" &&
+			entry.parentPath !== dist,
+	);
+}
+
+/** Whether a file is at `path`. */
+async function exists(path: string): Promise<boolean> {
+	try {
+		return (await stat(path)).isFile();
+	} catch {
+		return false;
+	}
 }
 
 /**
@@ -109,14 +157,7 @@ const CSS_IMPORT = /@import\s+"(\.{1,2}\/[^"]+\.css)"/g;
  * path; a missing one fails the build.
  */
 export async function copyImportedStyles(dist: string): Promise<void> {
-	const compiled = (await readdir(dist, { recursive: true, withFileTypes: true })).filter(
-		(entry) =>
-			entry.isFile() &&
-			entry.name.endsWith(".js") &&
-			relative(dist, entry.parentPath).split(sep)[0] !== "chunks" &&
-			entry.parentPath !== dist,
-	);
-	for (const entry of compiled) {
+	for (const entry of await compiledModules(dist)) {
 		const file = join(entry.parentPath, entry.name);
 		for (const [, path] of (await readFile(file, "utf8")).matchAll(STYLE_IMPORT)) {
 			await copyStyle(dist, join(entry.parentPath, path!));
@@ -165,12 +206,12 @@ export function bundleOptions(dist: string) {
 }
 
 /**
- * The launcher, `dist/p4.js`. No static import: ES modules are linked before any of them runs, so on a Node too old
- * for p4 a builtin it lacks (`node:sqlite` before 22.13, `enableCompileCache` before 22.1) would fail the whole graph
- * before a check could speak. It loads everything with `import()`: first the minimum-Node check (`minimum-node.js`,
- * a bundle of no imports), then Node's compile cache, so the bundle is compiled once and read from the cache
- * afterwards. Node's warning that `node:sqlite` is experimental is not for p4's users: experimental warnings are
- * dropped where they are emitted, and every other warning goes Node's own way (its printer, `--no-warnings`,
+ * The launcher, `dist/pi-roam.js`. No static import: ES modules are linked before any of them runs, so on a Node too
+ * old for p4 a builtin it lacks (`node:sqlite` before 22.13, `enableCompileCache` before 22.1) would fail the whole
+ * graph before a check could speak. It loads everything with `import()`: first the minimum-Node check
+ * (`minimum-node.js`, a bundle of no imports), then Node's compile cache, so the bundle is compiled once and read from
+ * the cache afterwards. Node's warning that `node:sqlite` is experimental is not for p4's users: experimental warnings
+ * are dropped where they are emitted, and every other warning goes Node's own way (its printer, `--no-warnings`,
  * `--redirect-warnings`, the listeners others added). The source path passes `--disable-warning=ExperimentalWarning`
  * instead; a command's `#!` line takes no flags portably.
  */

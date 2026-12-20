@@ -11,7 +11,7 @@ import { Button, Fieldset } from "@earendil-works/elanor-react";
 import { defineFacet, type SessionId, Translations, type WorkspaceId } from "@earendil-works/p4/v1";
 import type { ModelChoice } from "@earendil-works/p4/v1/harness";
 import type { ModelId, ProviderId } from "@earendil-works/p4/v1/providers";
-import { appView, FolderIcon, SheetFrame, useSheet } from "@earendil-works/p4/v1/web";
+import { appView, FolderIcon, RowList, SheetFrame, useSheet } from "@earendil-works/p4/v1/web";
 import { ModelPicker, useSessionModels } from "@earendil-works/p4/v1/web/providers";
 import { useRef, useState } from "react";
 import { providersPickerPlugin } from "./plugin.ts";
@@ -47,10 +47,10 @@ const ROWS = [
 export default defineFacet((_host, self) => {
 	self.contribute(Translations, messages.translations);
 	appView(self, {
-		app: providersPickerPlugin.app("home"),
+		id: providersPickerPlugin.app("home"),
 		title: messages.message("home"),
-		Icon: FolderIcon,
-		View: Pickers,
+		icon: FolderIcon,
+		component: Pickers,
 	});
 });
 
@@ -80,21 +80,35 @@ function Hooks({ workspace, session }: { readonly workspace: WorkspaceId; readon
 	);
 }
 
-/** `useSessionModels(workspace, "new")` as JSON (`undefined` while loading or denied). */
+/** `useSessionModels(workspace, "new")`'s rows as JSON (`undefined` while not ready: loading, denied or failed). */
 function NewRows({ id, workspace }: { readonly id: string; readonly workspace: WorkspaceId }) {
-	const rows = useSessionModels(workspace, "new");
+	const models = useSessionModels(workspace, "new");
 	return (
 		<pre data-rows={id}>
-			{rows === undefined ? "undefined" : JSON.stringify(rows.map(({ models }) => models.map((info) => info.model)))}
+			{models.kind !== "ready"
+				? "undefined"
+				: JSON.stringify(models.rows.map((row) => row.models.map((info) => info.model)))}
 		</pre>
 	);
 }
 
 /** `useSessionModels(session, "own")` as JSON. */
 function SessionRows({ session }: { readonly session: SessionId | undefined }) {
-	const rows = useSessionModels(session, "own");
-	return <pre data-rows="session">{rows === undefined ? "undefined" : JSON.stringify(rows)}</pre>;
+	const models = useSessionModels(session, "own");
+	return <pre data-rows="session">{models.kind !== "ready" ? "undefined" : JSON.stringify(models.rows)}</pre>;
 }
+
+/** Enough models to scroll, including a name that wraps on a phone. */
+const MANY = [
+	{
+		...ROWS[0]!,
+		models: Array.from({ length: 250 }, (_, i) => ({
+			...ROWS[0]!.models[1]!,
+			model: modelId(`test-${i}`),
+			name: i === 249 ? "Test model 249 with an extended name" : `Test model ${i}`,
+		})),
+	},
+];
 
 /** The pickers in each state. */
 function Choosing() {
@@ -171,6 +185,9 @@ function Choosing() {
 					variant="ghost"
 				/>
 			</div>
+			<RowList data={{ "data-picker": "settings" }}>
+				<ModelPicker models={MANY} onChange={change} value={value} variant="rows" onNone={() => setValue(null)} />
+			</RowList>
 			<div data-picker="gone-none">
 				<ModelPicker
 					models={[]}

@@ -12,7 +12,9 @@ import {
 	and,
 	eq,
 	invalid,
+	ne,
 	type PartyKey,
+	type PersonId,
 	prefix,
 	query,
 	type ThingId,
@@ -20,6 +22,7 @@ import {
 	type Tx,
 	type WorkspaceId,
 } from "@earendil-works/p4/v1";
+import type { AccessRules, Asks } from "./access-rules.ts";
 import type { Reads } from "./caches.ts";
 import {
 	AGENT_KEY_PREFIX,
@@ -34,8 +37,15 @@ import {
 	sourceKey,
 } from "./contract.ts";
 import { messages } from "./messages.ts";
+import type { RoleAnswer } from "./role-at.ts";
 import { admin, editor, type Role } from "./rungs.ts";
 import { NO_PARENT, NOT_ARCHIVED, Roles, type Tables } from "./tables.ts";
+
+/** Where a role row is set: at a workspace, or on a thing seen from it (living or coming down there). */
+export type RoleTarget = { readonly workspace: WorkspaceId; readonly thing: ThingId | undefined };
+
+/** A party's role at a target and the plugin roles a change of one part of its row keeps (`RoleWrites.held`). */
+export type HeldRole = { readonly role: Role; readonly extras: readonly string[] };
 
 /** A role row as a write puts it: where, for whom, which role and plugin roles, what wrote it and who set it. */
 export type RoleRowArgs = {
@@ -55,6 +65,9 @@ export type SystemRowOf =
 	| { readonly kind: "owner"; readonly pi: WorkspaceId; readonly person: Party & { readonly kind: "person" } }
 	| { readonly kind: "maker"; readonly at: ThingOrWorkspaceId; readonly by: Source }
 	| { readonly kind: "own-agents"; readonly session: WorkspaceId };
+
+/** No role at a target, so nothing to keep (`RoleWrites.held`). */
+const NO_ROLE_HELD: HeldRole = { role: "none", extras: [] };
 
 /** The role writes of one store object. */
 export class RoleWrites {
@@ -87,6 +100,23 @@ export class RoleWrites {
 	}
 
 	/**
+	 * What a write changing one part of `party`'s row at `target` keeps of the rest (`Workspace.setRole`,
+	 * `setRoleExtra`): its own row's rung and plugin roles there, read through `tx` (a change committed just before is
+	 * kept); without one, its role there from elsewhere (an own row above, a group's) as Share shows it, with those of
+	 * its plugin roles the target offers its audience (none it doesn't offer: the write's check would refuse it).
+	 */
+	async held(tx: Tx, rules: AccessRules, target: RoleTarget, party: Party): Promise<HeldRole> {
+		const key = partyKey(party);
+		const own = await tx.get(this.#t.roles, { at: target.thing ?? target.workspace, partyKey: key });
+		if (own !== undefined) return { role: own.role, extras: own.extras };
+		const there = roleThere(rules, target, key);
+		if (there === undefined) return NO_ROLE_HELD;
+		const roles = rules.rolesAt(target.workspace, target.thing);
+		const offered = new Set((party.kind === "agent" ? roles.agents : roles.people).map(({ name }) => name));
+		return { role: there.role, extras: there.extras.filter((extra) => offered.has(extra)) };
+	}
+
+	/**
 	 * Thing `thing` moved to `place` in this write: each session whose agents have a row on it (not None) and which it
 	 * now lives outside goes Private, as if the row were put now.
 	 */
@@ -104,6 +134,14 @@ export class RoleWrites {
 	async remove(tx: Tx, at: ThingOrWorkspaceId, party: Party): Promise<null> {
 		const key = { at, partyKey: partyKey(party) };
 		if ((await tx.get(this.#t.roles, key))?.archivedAt === NOT_ARCHIVED) tx.delete(this.#t.roles, key);
+		return null;
+	}
+
+	/** Removes the person's direct grants by party key, including grants on archived resources. */
+	async revokeDirectAccess(tx: Tx, person: PersonId): Promise<null> {
+		const key = partyKey({ kind: "person", person });
+		// A None row can stop a group grant from taking effect. Keep those rows.
+		tx.deleteWhere(this.#t.roles, (r) => and(eq(r.partyKey, key), ne(r.role, "none")));
 		return null;
 	}
 
@@ -138,6 +176,17 @@ export class RoleWrites {
 		if (line !== undefined && !line.private)
 			tx.update(this.#t.workspaces, { workspace: line.workspace }, { private: true });
 	}
+}
+
+/**
+ * Party `key`'s role at `target` as Share shows it (`AccessRules.shareRole`); none on a thing not available there, which
+ * the write's check refuses.
+ */
+function roleThere(rules: AccessRules, { workspace, thing }: RoleTarget, key: PartyKey): RoleAnswer | undefined {
+	const parties = rules.partiesOfKey(key);
+	if (thing === undefined) return rules.shareRole(parties, workspace, undefined);
+	const given = rules.available(workspace, thing);
+	return given === undefined ? undefined : rules.shareRole(parties, workspace, { thing, given });
 }
 
 /** A row the system writes: its party's `role` at `at`, written and set by the system as `as`. */
@@ -176,7 +225,7 @@ export function roleRowRefusal(
 	const place = at.kind === "workspace" ? at.workspace : c.places.get({ thing: at.thing })?.workspace;
 	if (party.kind === "group" && place !== undefined) {
 		const group = c.groups.get({ group: party.group });
-		if (group !== undefined && !usableAt(c, place, group.managedBy)) throw outsideSubtree(party, place);
+		if (group !== undefined && !usableAt(c, place, group.managedBy)) throw outsideSubtree(party);
 	}
 	if (
 		at.kind === "workspace" &&
@@ -188,6 +237,38 @@ export function roleRowRefusal(
 			message: messages.message("ownerRow"),
 		});
 	}
+}
+
+/**
+ * Refuses `extras` naming a role twice, or one `asks.rolesAt` doesn't offer `party`'s audience at `workspace` (on
+ * `thing` there: its kind's) that the party's row there doesn't hold already (`roleUnknown`): a row adds only plugin
+ * roles a kind there names, and a rung change keeps the ones it has whatever was uninstalled or removed since.
+ */
+export function extrasRefusal(
+	asks: Pick<Asks, "rolesAt" | "reads">,
+	{ workspace, thing }: { readonly workspace: WorkspaceId; readonly thing: ThingId | undefined },
+	party: Party,
+	extras: readonly string[],
+): void {
+	if (extras.length === 0) return;
+	const held = asks.reads.roles.get({ at: thing ?? workspace, partyKey: partyKey(party) })?.extras ?? [];
+	const offered = asks.rolesAt(workspace, thing)[party.kind === "agent" ? "agents" : "people"];
+	const names = new Set([...held, ...offered.map(({ name }) => name)]);
+	const seen = new Set<string>();
+	for (const extra of extras) {
+		if (!names.has(extra) || seen.has(extra))
+			throw invalid("args", `things: role ${extra} isn't offered here or is named twice`, {
+				message: messages.message("roleUnknown"),
+			});
+		seen.add(extra);
+	}
+}
+
+/** The refusal of a plugin role for `party` at `at` (`setRoleExtra`), where the party has no role: Share lists no row. */
+export function noRoleThere(party: Party, at: ThingOrWorkspaceId): Error {
+	return invalid("args", `things: ${partyKey(party)} has no role at ${at}: give it a role first`, {
+		message: messages.message("noRoleThere"),
+	});
 }
 
 /**
@@ -217,9 +298,12 @@ export function usableAt(c: Pick<Reads, "workspaces">, workspace: WorkspaceId, m
 	return false;
 }
 
-/** The refusal of `party`, a group a workspace manages, where that workspace is not on `workspace`'s path. */
-export function outsideSubtree(party: Party, workspace: WorkspaceId): Error {
-	return invalid("args", `things: ${partyKey(party)} is managed by another workspace: not usable in ${workspace}`, {
+/**
+ * The refusal of `party`, a group a workspace manages, where that workspace is not on the path of where it would be
+ * used: naming no place, as that one may be a thing's home the caller didn't name.
+ */
+export function outsideSubtree(party: Party): Error {
+	return invalid("args", `things: ${partyKey(party)} is managed by another workspace: not usable there`, {
 		message: messages.message("groupOutsideSubtree"),
 	});
 }

@@ -1,8 +1,9 @@
 // `SkillsList` (`skills-object.ts`) on a real server, This device the location's machine, a project's folder in the
 // case's own folder the working folder, This device's home the server's. Pins: the skills found there, each with its
 // source and its file's full path, and the files left out; a skill created or removed changes the list without anyone
-// asking again; the machine's home when no folder is given; a person the machine isn't given to is denied; a session's
-// agents with Work on the machine are let in.
+// asking again; the machine's home when no folder is given; a session's participant (Read alone on the machine there)
+// sees only the session folder's skills (never a machine-wide one) and nothing of another folder; a person with Read alone sees nothing where the place has no folders; a person let in on
+// nothing is denied; a session's agents with Work on the machine are let in.
 
 import assert from "node:assert/strict";
 import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
@@ -12,6 +13,7 @@ import { afterEach, beforeEach, describe, it } from "node:test";
 import {
 	BACKGROUND_CONTEXT as context,
 	type FolderPath,
+	followMembers,
 	type Host,
 	type P4Principal,
 	type Reference,
@@ -26,6 +28,7 @@ import { makeWorkspace, OneThing, Things } from "@earendil-works/p4/v1/server";
 import { SessionWorkspace } from "@earendil-works/p4/v1/sessions";
 import { ids, owner, person, type TestServer, testServer, within } from "@earendil-works/p4/v1/testing";
 import { BY } from "../../../test/things/kind-server.ts";
+import { eventually } from "../../../test/until.ts";
 import { HOME_FOLDER } from "../listed-location.ts";
 import { type FoundSkills, SkillsList } from "../skills-list.ts";
 
@@ -66,7 +69,12 @@ beforeEach(async () => {
 			await makeWorkspace(
 				things,
 				SessionWorkspace,
-				{ workspace: project, name: "Fix", input: { location: { machine, folder: ids.folder(work) } }, by: BY },
+				{
+					workspace: project,
+					name: "Fix",
+					input: { location: { kind: "folder", location: { machine, folder: ids.folder(work) } } },
+					by: BY,
+				},
 				ctx,
 			)
 		).workspace;
@@ -101,14 +109,23 @@ function held(
 	return client.hold(SkillsList, { workspace: w!.project, machine: w!.machine, folder }, context);
 }
 
-/** Waits until the list is found and `done` takes it; what it found. */
+/** Waits until the list is found and `done` takes it; what it found, its rows without their places. */
 async function listed(ref: Reference<typeof SkillsList>, done: (found: FoundSkills) => boolean, what: string) {
 	await until(ref.state, (state) => state.kind === "live", within("the list live", context));
-	return (await until(
-		ref.skills,
-		(value) => value.kind === "found" && done(value),
-		within(what, context),
-	)) as FoundSkills;
+	followMembers(ref, ["skills", "skipped"]);
+	const found = (): FoundSkills | undefined =>
+		ref.status.value !== "found"
+			? undefined
+			: {
+					kind: "found",
+					skills: ref.skills.value.rows.map(({ position: _, ...skill }) => skill),
+					skipped: ref.skipped.value.rows.map(({ position: _, ...file }) => file),
+				};
+	return eventually(() => {
+		const value = found();
+		if (value === undefined || !done(value)) throw new Error(`not yet: ${what}`);
+		return value;
+	});
 }
 
 /** The names of what `found` lists. */
@@ -117,7 +134,7 @@ const names = (found: FoundSkills) => found.skills.map(({ name }) => name);
 describe("the skills a location gives", () => {
 	it("lists project and user skills, each with its source and its file's full path", async () => {
 		const project = await putSkill(w!.work, "review");
-		const user = await putSkill(w!.t.home, "commit", "Writes commits.", ".pi/p4/skills");
+		const user = await putSkill(w!.t.home, "commit", "Writes commits.", ".config/pi/skills");
 		const found = await listed(held(), (value) => value.skills.length === 2, "both skills");
 		assert.deepEqual(found.skills, [
 			{
@@ -165,13 +182,41 @@ describe("the skills a location gives", () => {
 	});
 });
 
+/** Waits until `ref` is live, its look failed and its rows none: what a person with Read alone sees outside. */
+async function nothingFor(ref: Reference<typeof SkillsList>, what: string): Promise<void> {
+	await until(ref.state, (state) => state.kind === "live", within(`${what} live`, context));
+	followMembers(ref, ["skills"]);
+	await eventually(
+		() => (ref.status.value === "failed" ? ref.skills.value.rows.length : undefined),
+		(rows) => rows === 0,
+	);
+}
+
 describe("who may see the skills a location gives", () => {
-	it("denies a person the machine isn't given to", async () => {
-		// A Viewer of the project: This device's Use is a Participant's.
-		const leo = await person(w!.t, { name: "Leo", in: [w!.project], role: viewer }, context);
-		const ref = held(undefined, await w!.t.client(leo, context));
-		const state = await until(ref.state, (value) => value.kind === "failed", within("Leo denied", context));
+	it("denies a person let in on nothing of the machine", async () => {
+		const mia = await person(w!.t, { name: "Mia" }, context);
+		const ref = held(undefined, await w!.t.client(mia, context));
+		const state = await until(ref.state, (value) => value.kind === "failed", within("Mia denied", context));
 		assert.ok(state.kind === "failed" && state.cause.kind === "denied", "denied");
+	});
+
+	it("shows a person with Read alone nothing where the place has no folders", async () => {
+		// A Viewer of the project: Read alone on This device, and a project has no folders of its own.
+		const leo = await person(w!.t, { name: "Leo", in: [w!.project], role: viewer }, context);
+		await nothingFor(held(undefined, await w!.t.client(leo, context)), "Leo's list");
+	});
+
+	it("shows a session's participant only the session folder's skills, and nothing of another folder", async () => {
+		await putSkill(w!.work, "review");
+		await putSkill(w!.t.home, "commit", "Writes commits.", ".config/pi/skills");
+		const ben = await person(w!.t, { name: "Ben", in: [w!.session], role: "participant" }, context);
+		const client = await w!.t.client(ben, context);
+		const at = (folder: string) =>
+			client.hold(SkillsList, { workspace: w!.session, machine: w!.machine, folder: folder as FolderPath }, context);
+		const found = await listed(at(w!.work), (value) => value.skills.length > 0, "the session folder's skills");
+		// The machine-wide skill (the home's) is outside the session's folder.
+		assert.deepEqual(names(found), ["review"]);
+		await nothingFor(at(w!.folder), "another folder's list");
 	});
 
 	it("lets in a session's agents with Work on the machine", async () => {
@@ -184,15 +229,15 @@ describe("who may see the skills a location gives", () => {
 					machine: w!.machine,
 					folder: w!.work as FolderPath,
 				});
-				return until(
-					ref.skills,
-					(value) => value.kind === "found" && value.skills.length > 0,
-					within("found", ctx),
-				);
+				followMembers(ref, ["skills"]);
+				return until(ref.skills, (value) => value.rows.length > 0, within("found", ctx));
 			},
 			context,
 			{ principal: agents },
 		);
-		assert.deepEqual(found.kind === "found" ? names(found) : [], ["review"]);
+		assert.deepEqual(
+			found.rows.map(({ name }) => name),
+			["review"],
+		);
 	});
 });

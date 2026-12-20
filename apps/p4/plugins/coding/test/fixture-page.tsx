@@ -5,16 +5,17 @@
 // world behind it: `RailView` inside a sidebar-wide column. A
 // fixture names the coding plugin's own rail sections and session rows' look by id and kind (its data carries no
 // views): the page puts the registered ones in their place. What the views would call is recorded in `window.calls`
-// (the act's name and its first argument). Test code: plain elements around the components.
+// (the act's name and its first argument). The fixture's level source answers its levels, so nothing is held. Test
+// code: plain elements around the components.
 
 import { defineFacet } from "@earendil-works/p4/v1";
-import { PageRoot, useComponent, useRegistry, useRoute } from "@earendil-works/p4/v1/web";
-import { SessionMark } from "@earendil-works/p4/v1/web/sessions";
-import { useMemo } from "react";
+import { useRegistry } from "@earendil-works/p4/v1/web";
+import { PageRoot, useRoute } from "@earendil-works/p4/v1/web/kit";
+import { useMemo, useState } from "react";
 import { CodingRailRows, CodingRailSections, RailView } from "../contract.web.ts";
 import { type RailFixture, railFixtures } from "../fixtures/rail.ts";
-import { railModelOf } from "../rail-model.ts";
-import { SessionMarks } from "../session-rows.tsx";
+import { RailPinsProvider, type ShownPins } from "../rail-data.tsx";
+import { railMenusOf, railModelOf } from "../rail-model.ts";
 
 export default defineFacet((_host, self) => {
 	self.contribute(PageRoot, FixturePage);
@@ -44,23 +45,23 @@ function FixturePage() {
 /** `RailView` over a rail fixture, its calls recorded on the window. */
 function Rail({ fixture }: { readonly fixture: RailFixture }) {
 	(window as Recorded).calls = fixture.calls;
+	const [pins, setPins] = useState<ShownPins>();
 	const sections = useRegistry(CodingRailSections);
 	const rows = useRegistry(CodingRailRows);
 	const model = useMemo(() => {
 		const { inputs } = fixture;
-		return railModelOf({
+		const registered = {
 			...inputs,
-			sections: inputs.sections.map((one) => sections?.find((entry) => entry.id === one.id) ?? one),
+			sections: inputs.sections.map((one) => sections?.find((entry) => entry.part === one.part) ?? one),
 			rows: new Map([...inputs.rows].map(([kind, row]) => [kind, rows?.get(kind) ?? row])),
-		});
+		};
+		return railModelOf({ ...registered, menus: railMenusOf(registered) });
 	}, [fixture, sections, rows]);
-	// The mark the app's frame gives its rail.
-	const Mark = useComponent(SessionMark);
 	return (
-		<SessionMarks.Provider value={Mark}>
-			<aside style={{ inlineSize: "18rem", overflow: "auto" }}>
+		<aside data-coding-rail-scroll="" style={{ inlineSize: "18rem", overflow: "auto" }}>
+			<RailPinsProvider source={fixture.inputs.source} shown={pins} report={setPins}>
 				<RailView model={model} />
-			</aside>
-		</SessionMarks.Provider>
+			</RailPinsProvider>
+		</aside>
 	);
 }

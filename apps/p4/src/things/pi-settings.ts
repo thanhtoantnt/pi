@@ -1,17 +1,35 @@
-// The `PiSettings` registry (target §20, "Workspace Settings"): the rows of Pi's "This Pi" group, the install's own
-// settings for its owners (not things): each plugin contributes rows by key and order, the chrome its Plugins row; the
-// things layer draws its Start app row itself. Composed in order, then by key. Page-only.
+// The `PiSettings` registry (target §20): plugin settings rows on Pi's Settings face, for owners. Page-only.
 
+import type { ComposeContext, RegistryTable } from "@earendil-works/p4/v1";
 import type { ComponentType } from "react";
+import { collectedByKey } from "./collect.ts";
 import { thingsPlugin } from "./plugin.ts";
 
-/** One row of "This Pi": its key, where it stands (lower first), and the row (a settings row, `rows.tsx`). */
-export type PiSetting = { readonly key: string; readonly order: number; readonly Row: ComponentType };
+/**
+ * One settings row, a place registry's entry: its group (`this-pi`, the owners' This Pi; `things`, after Pi's things),
+ * its name (`<plugin>.<name>`), its place in its group (the chrome's Plugins 10 and Policy 11 in This Pi; ties in
+ * plugin order) and its component, which draws the row.
+ */
+export type PiSetting = {
+	readonly slot: "this-pi" | "things";
+	readonly part: string;
+	readonly order: number;
+	readonly component: ComponentType;
+};
 
-/** The rows, in order. */
-export const PiSettings = thingsPlugin.registry<PiSetting, readonly PiSetting[]>("pi-settings", { version: 1 });
+/** Every plugin's rows, by `order`, ties in plugin order; a `part` contributed twice is reported, the first kept. */
+// 2: entries as an array, each with `slot` and `part` (they were `section`, left out for This Pi, and `key`).
+export const PiSettings = thingsPlugin.registry<readonly PiSetting[], readonly PiSetting[]>("pi-settings", {
+	version: 2,
+});
 
-/** The contributions' rows in order, then by key. */
-export function piSettingsOf(rows: readonly PiSetting[]): readonly PiSetting[] {
-	return [...rows].sort((a, b) => a.order - b.order || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+/** Composes `PiSettings` (see the registry). */
+export function piSettingsOf(
+	table: RegistryTable<readonly PiSetting[]>,
+	{ report }: ComposeContext,
+): readonly PiSetting[] {
+	// A stable sort keeps plugin order among ties.
+	return Array.from(collectedByKey(table, (row) => row.part, report).values(), ({ value }) => value).sort(
+		(a, b) => a.order - b.order,
+	);
 }

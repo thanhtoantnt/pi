@@ -1,18 +1,15 @@
-// The chips in the composer's text: a mention (of any mention type: a person, an agent, a thing), sent as a mention
-// part whose words are `@<label>`; a pasted text of more than ten lines, sent as that text; a long answer quoted
-// whole, sent as its Markdown quote in place; and a file from this browser while it uploads (`uploads.ts`), never sent
-// nor stored: once landed it becomes its file's mention. Backspace turns a mention back into its text (the suggestions
-// open on it, and a space typed after the text makes it the chip again) and selects any other chip first (a paste, a
-// quote, an upload), as each is costly to lose. The callbacks are module-level: the prompt renders every chip again when one changes
-// identity. Ported from p3's transcript plugin (its composer on Elanor's Composer).
+// The chips in the composer's text: mentions, long pastes, quoted answers and files while they upload.
+// An upload's chip is never sent nor stored: once landed it becomes its file's mention.
+// Backspace selects a paste, a quote or an upload first, as each is costly to lose. The callbacks are module-level:
+// the prompt renders every chip again when one changes identity.
 
 import { Chip, Composer, type ComposerValue } from "@earendil-works/elanor-react";
-import { arr, lit, obj, type Static, str, union } from "@earendil-works/p4/v1";
+import { arr, type JsonValue, lit, obj, type Static, str, union } from "@earendil-works/p4/v1";
 import type { SentMention } from "@earendil-works/p4/v1/harness";
 import { type MentionPart, type MentionWhere, PartyMention } from "@earendil-works/p4/v1/mentions";
 import type { SendPart } from "@earendil-works/p4/v1/sessions";
 import { DescriptionIcon, UploadFileIcon, useMessages } from "@earendil-works/p4/v1/web";
-import { MentionChip } from "@earendil-works/p4/v1/web/mentions";
+import { MentionChip, type MentionParts } from "@earendil-works/p4/v1/web/mentions";
 import { createContext, type ReactNode, use, useSyncExternalStore } from "react";
 import styles from "./composer.module.css";
 import type { Quote } from "./contract.web.ts";
@@ -47,6 +44,11 @@ export type MessageChip = MentionChip | Static<typeof PasteChip> | Static<typeof
 
 /** A message as the composer holds it (Elanor's `ComposerValue`). */
 export type Message = ComposerValue<MessageChip>;
+
+/** Whether `segment` is an upload's chip (`UploadChip`): a file from this browser, never stored. */
+export function isUpload(segment: Message[number]): segment is UploadChip {
+	return typeof segment !== "string" && segment.kind === "upload";
+}
 
 /**
  * The message as parts: words and mentions, in order, what is sent. A paste is its text; a quote chip becomes a
@@ -84,6 +86,15 @@ export function toParts(value: Message): SendPart[] {
 	return parts;
 }
 
+/**
+ * Mention `part` as a new chip of the composer's (dropped, pasted). Its editor's id is a key within the draft, never
+ * sent nor a stored record's id; its subject came as JSON (checked against its type's schema where the chip is drawn),
+ * which the part's `unknown` hides from TypeScript.
+ */
+export function mentionChip(part: MentionPart): MentionChip {
+	return { ...part, id: crypto.randomUUID(), subject: part.subject as JsonValue };
+}
+
 /** A mention chip as a send carries it: without the editor's id. */
 function mentionPart({ type, subject, label }: MentionChip): MentionPart {
 	return { kind: "mention", type, subject, label };
@@ -91,31 +102,30 @@ function mentionPart({ type, subject, label }: MentionChip): MentionPart {
 
 /** The message as text: what is copied and what a reverted mention becomes; a mention is its `@<label>`. */
 export function toText(value: Message): string {
-	return toParts(value)
-		.map((part) => (typeof part === "string" ? part : `@${part.label}`))
-		.join("");
+	return saidText(toParts(value));
 }
 
-/** `parts` as a composer value again: words, and each mention as a new chip (a refused send's, put back). */
-export function partsValue(parts: readonly SendPart[]): Message {
-	return parts.map((part) =>
-		typeof part === "string"
-			? part
-			: { kind: "mention", id: crypto.randomUUID(), label: part.label, type: part.type, subject: part.subject },
-	);
+/** The said text `parts` make, as the worker makes it: words, and each mention as `@<label>`. */
+export function saidText(parts: readonly SendPart[]): string {
+	return parts.map((part) => (typeof part === "string" ? part : `@${part.label}`)).join("");
 }
 
 /**
  * What a sent message said as a composer value again (a queued message taken back to edit): its words, and each mention
  * whose stored place still holds its words (`@<label>`) as a new chip there; any other stays words.
  */
-export function saidValue(text: string, mentions: readonly SentMention[]): Message {
+export function saidValue(
+	text: string,
+	mentions: readonly Pick<SentMention, "type" | "subject" | "label" | "at" | "end">[],
+): Message {
 	const value: (string | MessageChip)[] = [];
 	let from = 0;
 	for (const { type, subject, label, at, end } of mentions) {
 		if (at < from || text.slice(at, end) !== `@${label}`) continue;
 		if (at > from) value.push(text.slice(from, at));
-		value.push({ kind: "mention", id: crypto.randomUUID(), label, type, subject });
+		// The editor's id of the chip: a key within the draft, never sent nor a stored record's id. The subject was sent
+		// as JSON (its type's schema checked it then), which the entry's `unknown` hides from TypeScript.
+		value.push({ kind: "mention", id: crypto.randomUUID(), label, type, subject: subject as JsonValue });
 		from = end;
 	}
 	if (from < text.length) value.push(text.slice(from));
@@ -141,12 +151,17 @@ export const renderChip = (chip: MessageChip): ReactNode => <ChipView chip={chip
 const MAX_PASTED_LINES = 10;
 
 /**
- * A pasted `text` as it goes in: itself, or a chip past `MAX_PASTED_LINES`. Elanor does not call it for
+ * A pasted `text` as it goes in: a chip past `MAX_PASTED_LINES`; else a copy of sent chips (`copied`, its words and
+ * mentions: `pastedMentionParts`) as its words and the chips again; else itself. Elanor does not call it for
  * Cmd/Ctrl+Shift+V, which pastes the text as text, and Undo after a chip gives the text as text (spec row).
  */
-export function pastedValue(text: string, label: (lines: number) => string): Message {
+export function pastedValue(text: string, label: (lines: number) => string, copied?: MentionParts): Message {
 	const lines = text.split("\n").length;
-	if (lines <= MAX_PASTED_LINES) return [text];
+	if (lines <= MAX_PASTED_LINES)
+		return copied === undefined
+			? [text]
+			: copied.map((part) => (typeof part === "string" ? part : mentionChip(part)));
+	// The editor's id of the chip: a key within the draft, never sent nor a stored record's id.
 	return [{ kind: "paste", id: crypto.randomUUID(), label: label(lines), text }];
 }
 
@@ -322,8 +337,12 @@ function ChipView(props: { readonly chip: MessageChip }) {
 }
 
 /**
- * A file from this browser on its way (Max's File chip): "Upload › name", the name in the secondary colour over a bar
- * filling at its foot while it uploads (Elanor's `Chip.Progress`); failed, the negative hue and why in its tooltip.
+ * A file from this browser on its way (Max's File chip): "Upload › name", its place quieter (Elanor's chip quiets a
+ * label before another), the name in the secondary colour over a bar filling at its foot while it uploads (Elanor's
+ * `Chip.Progress`, its labels quieted by Elanor); held until the send, its size after the name and "Uploads when you
+ * send" in its tooltip; failed, the negative hue and why in its tooltip. The size is no `Chip.Label`: Elanor caps
+ * every label before another at half the chip, so the name would be cut there while the chip kept the width of the
+ * whole name, empty after the size.
  */
 function UploadChipView({ chip, uploads }: { readonly chip: UploadChip; readonly uploads: DraftUploads }) {
 	const { t } = useMessages(messages);
@@ -340,7 +359,9 @@ function UploadChipView({ chip, uploads }: { readonly chip: UploadChip; readonly
 					variant="soft"
 				/>
 			}
-			tooltip={failed ? t("uploadFailedTip", state.why) : chip.label}
+			tooltip={
+				failed ? t("uploadFailedTip", state.why) : state?.kind === "pending" ? t("uploadsAtSend") : chip.label
+			}
 		>
 			<Chip.Icon>
 				<UploadFileIcon />
@@ -348,6 +369,11 @@ function UploadChipView({ chip, uploads }: { readonly chip: UploadChip; readonly
 			<Chip.Label>{t("upload")}</Chip.Label>
 			<Chip.Separator />
 			<Chip.Label>{chip.label}</Chip.Label>
+			{state?.kind === "pending" ? (
+				<span className={styles.uploadSize} data-upload-size="">
+					{t("fileSize", state.size)}
+				</span>
+			) : null}
 			{state?.kind === "uploading" ? (
 				<Chip.Progress
 					aria-label={t("uploading", chip.label)}

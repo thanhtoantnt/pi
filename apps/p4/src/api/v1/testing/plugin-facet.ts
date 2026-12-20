@@ -1,23 +1,23 @@
-// Another plugin loaded as a plugin in a test (`pluginFacet`, `builtInPlugin`): a test that runs a plugin's facet beside
-// others on a host of its own (`kindServer`'s `beside`, a stand-in server) gets each other plugin's facet built and
-// evaluated as a Pi builds it, never by importing that plugin's files: a test reaches another plugin only through its
-// contracts, as its production code does.
+// Another plugin loaded as a plugin in a test (`pluginFacet`, `builtInPlugin`), its facet built as a Pi builds it,
+// never by importing that plugin's files: a test reaches another plugin only through its contracts, as production does.
 
-import { mkdtemp, realpath, rm, symlink } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { basename, dirname, join } from "node:path";
+import { realpath } from "node:fs/promises";
+import { dirname, join } from "node:path";
 import type { Context } from "@earendil-works/chord/context";
-import { buildFacet, discoverPlugins, evaluateFacet, type Plugin } from "@earendil-works/chord/plugins";
+import { buildFacet, type Discovery, discoverPlugins, evaluateFacet, type Plugin } from "@earendil-works/chord/plugins";
 import type { P4Principal, PluginFacet } from "@earendil-works/p4/v1";
 import { KINDS } from "../../../app.ts";
 import { PLUGIN_API, PLUGINS } from "../../../install.ts";
+import { discoverOneRepository } from "../../../repository-discovery.ts";
 import { SERVER_MODULES } from "../../../server.ts";
 import { WORKER_MODULES } from "../../../worker.ts";
+import { FACET_CACHE } from "./facet-cache.ts";
+import { HOST_EXPORTS } from "./host-exports.ts";
 
 /** The API modules each facet kind's process has. */
 const MODULES = { server: SERVER_MODULES, worker: WORKER_MODULES } as const;
 
-/** The folder of built-in plugin `name` (`"environments"`, its folder's name): what `pluginFacet` and `testPlugin` take. */
+/** The folder of built-in plugin `name` (`"environments"`, its folder's name), for `pluginFacet` and `testPlugin`. */
 export function builtInPlugin(name: string): string {
 	return join(PLUGINS, name);
 }
@@ -41,12 +41,26 @@ export async function pluginFacet(
 	context: Context,
 	options: PluginFacetOptions = {},
 ): Promise<PluginFacet<P4Principal>> {
+	return builtFacet(dir, kind, MODULES[kind], context, options);
+}
+
+/**
+ * The facet of `kind` of the plugin in `dir`, as `pluginFacet` builds it, evaluated with `modules`, the API modules and
+ * host packages that kind's process has: a page stand-in's web facets (`/v1/testing/page`) with the page's.
+ */
+export async function builtFacet(
+	dir: string,
+	kind: keyof typeof KINDS,
+	modules: Readonly<Record<string, unknown>>,
+	context: Context,
+	options: PluginFacetOptions = {},
+): Promise<PluginFacet<P4Principal>> {
 	const real = await realpath(dir);
 	const root = options.root === undefined ? undefined : await realpath(options.root);
 	const key = `${kind} ${root ?? ""} ${real}`;
 	let built = BUILT.get(key);
 	if (built === undefined) {
-		built = build(real, root, kind, context);
+		built = build(real, root, kind, modules, context);
 		BUILT.set(key, built);
 		// A failed build is not kept: the next call builds again.
 		built.catch(() => BUILT.delete(key));
@@ -60,21 +74,28 @@ export async function pluginFacet(
  */
 const BUILT = new Map<string, Promise<PluginFacet<P4Principal>>>();
 
-/** Builds and evaluates the facet of `kind` of the plugin in `real`, found in `root` (see `pluginFacet`). */
+/**
+ * Builds and evaluates the facet of `kind` of the plugin in `real`, found in `root`, with `modules` (see
+ * `pluginFacet`).
+ */
 async function build(
 	real: string,
 	root: string | undefined,
-	kind: "server" | "worker",
+	kind: keyof typeof KINDS,
+	modules: Readonly<Record<string, unknown>>,
 	context: Context,
 ): Promise<PluginFacet<P4Principal>> {
-	const modules = MODULES[kind];
 	return discovered(real, root, context, async (plugin, plugins) => {
-		const built = await buildFacet(
-			plugin,
-			kind,
-			{ hostPackages: Object.keys(modules), platform: KINDS[kind].platform, plugins, api: PLUGIN_API },
-			context,
-		);
+		const options = {
+			hostPackages: Object.keys(modules),
+			platform: KINDS[kind].platform,
+			plugins,
+			api: PLUGIN_API,
+			hostExports: HOST_EXPORTS,
+		};
+		const built = await (FACET_CACHE === undefined
+			? buildFacet(plugin, kind, options, context)
+			: FACET_CACHE.facet(plugin, kind, options, context));
 		if (built.kind === "failed") throw new Error(`pluginFacet: ${real} failed to build:\n${built.errors.join("\n")}`);
 		return { name: plugin.name, facet: evaluateFacet<P4Principal>(built, { hostPackages: modules, plugin }) };
 	});
@@ -82,8 +103,8 @@ async function build(
 
 /**
  * Runs `withPlugin` with the plugin in `real` as its root discovers it and the plugins of that discovery: `root`, the
- * built-in plugins' root for a built-in, else a root of its own linking the plugin's folder (removed after), as
- * `testServer` links a plugin under test.
+ * built-in plugins' root for a built-in, else the plugin's folder as a repository of its own (`discoverOneRepository`),
+ * as `testServer` links a plugin under test.
  */
 async function discovered<T>(
 	real: string,
@@ -91,26 +112,22 @@ async function discovered<T>(
 	context: Context,
 	withPlugin: (plugin: Plugin, plugins: readonly Plugin[]) => Promise<T>,
 ): Promise<T> {
-	if (root !== undefined) return foundIn(real, root, context, withPlugin);
+	const kinds = Object.keys(KINDS);
+	if (root !== undefined) return foundIn(real, root, await discoverPlugins([root], { kinds }, context), withPlugin);
 	const builtIn = await realpath(PLUGINS);
-	if (dirname(real) === builtIn) return foundIn(real, builtIn, context, withPlugin);
-	const own = await mkdtemp(join(tmpdir(), "p4-plugin-facet-"));
-	try {
-		await symlink(real, join(own, basename(real)), "dir");
-		return await foundIn(real, own, context, withPlugin);
-	} finally {
-		await rm(own, { recursive: true, force: true });
+	if (dirname(real) === builtIn) {
+		return foundIn(real, builtIn, await discoverPlugins([builtIn], { kinds }, context), withPlugin);
 	}
+	return foundIn(real, "a root of its own", await discoverOneRepository(real, kinds, context), withPlugin);
 }
 
-/** Discovers `root`, then runs `withPlugin` with the plugin in `real` there; rejects naming the problem when none is. */
+/** Runs `withPlugin` with the plugin in `real` of `discovery` (of `root`); rejects naming the problem when none is. */
 async function foundIn<T>(
 	real: string,
 	root: string,
-	context: Context,
+	{ plugins, problems }: Discovery,
 	withPlugin: (plugin: Plugin, plugins: readonly Plugin[]) => Promise<T>,
 ): Promise<T> {
-	const { plugins, problems } = await discoverPlugins([root], { kinds: Object.keys(KINDS) }, context);
 	const plugin = plugins.find((each) => each.dir === real);
 	if (plugin !== undefined) return withPlugin(plugin, plugins);
 	const problem = problems.find(({ path }) => path === real)?.error;

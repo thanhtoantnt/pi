@@ -1,11 +1,7 @@
-// Each kind as this store last registered it (`pi.things.kind-forms`, a cached table): the form of its
-// summary in use (`summaries.ts`) and a thing kind's ticks (its contract's version, whom each tick is for, the lowest
-// rung that has it, the ticks each gives, and whether a nearer thing of it overrides those above: what its rung table is
-// built from). Recorded by one commit for every kind whose row a registration finds otherwise (the store's registry
-// handlers, and a fact write that judges its kind first), the row put whole. A kind uninstalled since is answered by
-// its recorded ticks (`lookup.ts`): its things stay in the lists of those let in on them, marked not available (target
-// §14), as before it went, until its next registration records it anew; a kind never registered on this store has
-// none, and its things answer nobody.
+// Each kind as this store last registered it (`pi.things.kind-forms`, a cached table): its summary form and ticks.
+// A kind uninstalled since is answered by its recorded ticks: its things stay in the lists of those let in on them,
+// marked not available (target §14), until its next registration; a kind never registered on this store has none, and
+// its things answer nobody.
 
 import {
 	type CachedRead,
@@ -113,7 +109,7 @@ const recorded = new WeakMap<KindInfo, RecordedTicks>();
 
 /**
  * The ticks of `info`'s contract the things layer knows (those with a `for`: a workspace's internal ones are none of
- * them), each with whom it is for, its reach and the known ticks it gives directly.
+ * them), each with whom it is for, its reach, its `here` and the known ticks it gives directly.
  */
 export function declaredTicksOf(info: KindInfo): RecordedTicks["ticks"] {
 	return ticksOf(info.contract).flatMap(({ name, gives }) => {
@@ -126,6 +122,7 @@ export function declaredTicksOf(info: KindInfo): RecordedTicks["ticks"] {
 						for: forWhom,
 						// Each of the contract's ticks has its reach (`atLeast` in `defineThing` and `Kind.evolve`).
 						atLeast: info.atLeast[name]!,
+						here: info.here[name]!,
 						gives: gives.filter((member) => tickFor(info, member) !== undefined),
 					},
 				];
@@ -150,6 +147,7 @@ function sameTicks(a: RecordedTicks | undefined, b: RecordedTicks | undefined): 
 				tick.name === b.ticks[i]!.name &&
 				tick.for === b.ticks[i]!.for &&
 				sameReach(tick.atLeast, b.ticks[i]!.atLeast) &&
+				tick.here === b.ticks[i]!.here &&
 				sameNames(tick.gives, b.ticks[i]!.gives),
 		)
 	);

@@ -1,5 +1,5 @@
 // The packages probe (`test/host-packages.test.ts`, `test/check-value.test.ts`): a web facet with no packages of its
-// own that imports every host package the page shares beside React and Elanor (React DOM, Marked, Elanor's Markdown, the six
+// own that imports every host package the page shares beside React and Elanor (React DOM, Marked, Elanor's Markdown, the
 // Base UI parts) and the icons from `/v1/web`, and renders each; it builds only while each is a host
 // package and loads only while the page hands each out. What one shared instance makes possible is shown on the page:
 // React DOM's `createPortal` is `/v1/web`'s, Base UI's collapsible parts are Elanor's (its trigger and panel open
@@ -7,6 +7,7 @@
 // on the page. Test code: plain elements where Elanor's would add nothing.
 
 import { Accordion } from "@base-ui/react/accordion";
+import { Autocomplete } from "@base-ui/react/autocomplete";
 import { Button } from "@base-ui/react/button";
 import { Collapsible } from "@base-ui/react/collapsible";
 import { ContextMenu } from "@base-ui/react/context-menu";
@@ -20,7 +21,6 @@ import {
 	ArrowDownwardIcon,
 	ArrowUpwardIcon,
 	AutoAwesomeIcon,
-	AutorenewIcon,
 	ChatBubbleIcon,
 	CloseSmallIcon,
 	CompressIcon,
@@ -30,7 +30,6 @@ import {
 	ForumIcon,
 	LanIcon,
 	MoveUpIcon,
-	PageRoot,
 	ReplyIcon,
 	RestartAltIcon,
 	ShapesIcon,
@@ -39,6 +38,7 @@ import {
 	UploadFileIcon,
 	createPortal as webPortal,
 } from "@earendil-works/p4/v1/web";
+import { PageRoot } from "@earendil-works/p4/v1/web/kit";
 import { lexer } from "marked";
 import type { ReactElement } from "react";
 import { createPortal } from "react-dom";
@@ -53,7 +53,6 @@ const ICONS = {
 	ArrowDownwardIcon,
 	ArrowUpwardIcon,
 	AutoAwesomeIcon,
-	AutorenewIcon,
 	ChatBubbleIcon,
 	CloseSmallIcon,
 	CompressIcon,
@@ -98,6 +97,9 @@ function PackagesProbe() {
 					<Accordion.Panel data-accordion-panel>first</Accordion.Panel>
 				</Accordion.Item>
 			</Accordion.Root>
+			<Autocomplete.Root>
+				<Autocomplete.Input aria-label="Search" data-autocomplete />
+			</Autocomplete.Root>
 			<Button data-button>press</Button>
 			<Popover.Root>
 				<Popover.Trigger data-popover-trigger>pop</Popover.Trigger>

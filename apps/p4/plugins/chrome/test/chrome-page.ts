@@ -15,10 +15,22 @@ import {
 	type StoreWrites,
 	type Viewport,
 } from "@earendil-works/p4/v1/testing";
-import { at, historyMoves, PAINTED, pathTo, recordHistory } from "../../../test/page-tools.ts";
+import { at, historyMoves, meOver, PAINTED, pathTo, piSettings, recordHistory } from "../../../test/page-tools.ts";
 import { WITHOUT_APPS } from "../../../test/support.ts";
 import { paging, personOf, type Tree, type Who } from "../../../test/test-app-page.ts";
-export { at, historyMoves, PAINTED, pathTo, personOf, recordHistory, type StoreWrites, type Tree, type Who };
+export {
+	at,
+	historyMoves,
+	meOver,
+	PAINTED,
+	pathTo,
+	personOf,
+	piSettings,
+	recordHistory,
+	type StoreWrites,
+	type Tree,
+	type Who,
+};
 
 /** A page signed in as `who`, its root the chrome; closed however `fn` ends. */
 export function chromePage(
@@ -71,6 +83,12 @@ export function press(page: OpenedPage, selector: string): Promise<void> {
 	return page.browser.evaluate(`document.querySelector(${JSON.stringify(selector)}).click()`);
 }
 
+/** The DevTools modifier for the page's `mod` shortcuts is Meta (4) on Apple devices and Ctrl (2) elsewhere. */
+export async function modOf(browser: Browser): Promise<number> {
+	const apple = await browser.evaluate<boolean>(`/^(Mac|iPhone|iPad|iPod)/.test(navigator.platform)`);
+	return apple ? 4 : 2;
+}
+
 /**
  * Holds the page's animation frames while `when` (a script) holds: a frame asked then waits until `resumeFrames()`;
  * the browser's own frames (layout, media queries) still run.
@@ -93,7 +111,7 @@ export async function holdFrames(browser: Browser, when = "true"): Promise<void>
 
 /** What the chrome says when signing out failed, and when the server refused to end the sign-in. */
 export const SIGN_OUT_FAILED = "Signing out didn't work. Check the connection and try again.";
-export const SIGN_OUT_REFUSED = "This sign-in can't be ended here: another sign-in provider made it.";
+export const SIGN_OUT_REFUSED = "This browser can't be signed out here: another sign-in provider signed it in.";
 
 /** The chrome's failure line's text, `null` while there is none. */
 export const ERROR_TEXT = `(document.querySelector("[data-error-line]")?.textContent ?? null)`;
@@ -107,7 +125,7 @@ export function failSignOut(page: OpenedPage, how: number | "network"): Promise<
 		window.realFetch ??= window.fetch;
 		window.sent = 0;
 		window.fetch = (input, init) => {
-			if (!String(input).endsWith("/_p4/sign-out")) return window.realFetch(input, init);
+			if (!String(input).endsWith("/_pi-roam/sign-out")) return window.realFetch(input, init);
 			window.sent += 1;
 			return ${how === "network" ? `Promise.reject(new TypeError("network lost"))` : `Promise.resolve(new Response(null, { status: ${how} }))`};
 		};
