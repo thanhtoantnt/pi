@@ -2,7 +2,7 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setKeybindings } from "@earendil-works/pi-tui";
-import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { KeybindingsManager } from "../src/core/keybindings.ts";
 import type { SessionInfo } from "../src/core/session-manager.ts";
 import { SessionSelectorComponent } from "../src/modes/interactive/components/session-selector.ts";
@@ -387,12 +387,13 @@ describe("session selector path/delete interactions", () => {
 		list.handleInput("\x1b[A");
 		expect(list.getSelectedSessionPath()).toBe(sessions[0]!.path);
 
+		// The file can disappear before the delete handler finishes reloading the session list.
+		const onDelete = vi.fn(list.onDeleteSession!);
+		list.onDeleteSession = onDelete;
 		list.handleInput(CTRL_D);
 		list.handleInput("\r");
-		for (let i = 0; i < 10 && existsSync(sessions[0]!.path); i++) {
-			await new Promise((resolve) => setTimeout(resolve, 10));
-		}
-		await flushPromises();
+		expect(onDelete).toHaveBeenCalledWith(sessions[0]!.path);
+		await onDelete.mock.results[0]!.value;
 
 		expect(existsSync(sessions[0]!.path)).toBe(false);
 		expect(list.getSelectedSessionPath()).toBe(sessions[1]!.path);

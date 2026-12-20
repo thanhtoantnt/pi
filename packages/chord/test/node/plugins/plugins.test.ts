@@ -1827,6 +1827,8 @@ describe("installs through the component", () => {
 			JSON.stringify({ dependencies: {}, chord: { plugins: ["polls", "stats"] } }),
 		);
 		await waitFor(() => expect(plugins.state.value).toMatchObject({ install: ["suite/polls", "suite/stats"] }));
+		// A second FSEvents batch for the same edit must not look like a change during the install.
+		await settleFileEvents();
 		await plugins.installDependencies("suite/stats", context);
 		expect(plugins.state.value).toMatchObject({ install: [], dirty: ["suite/polls", "suite/stats"] });
 		expect(readFileSync(join(tools, "runs"), "utf8")).toBe(`${await realpath(join(root, "suite"))}\n`);
